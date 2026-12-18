@@ -1,3 +1,10 @@
 /difftest/js/node_modules/
 .DS_Store
 /coverage.out
+
+# Docs site
+/docs/node_modules/
+/docs/.blume/
+/docs/.astro/
+/docs/dist/
+/docs/.vercel/

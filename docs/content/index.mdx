@@ -1,0 +1,73 @@
+---
+title: OpenUI for Go
+description: Parse, stream, run, check and prompt OpenUI Lang in pure Go, with no JavaScript runtime and no dependencies.
+sidebar:
+  label: Overview
+  icon: book-open
+---
+
+OpenUI for Go is [OpenUI Lang](https://www.openui.com/docs/openui-lang/syntax), the language models write interfaces in, as a Go package. It parses, streams, runs, checks and prompts, so a desktop app, a terminal UI, a game or a Go server can draw, run or validate what a model wrote. It is the language core with no UI: you bring the renderer, or use [openui-mygo](https://openui-mygo.vercel.app).
+
+## Install
+
+```sh
+go get github.com/Aniket-508/openui-go/openui-lang
+```
+
+It needs Go 1.26 or later, and only the standard library. A Go name can't hold a hyphen, so the package is `openuilang`. Name it in the import:
+
+```go
+import openuilang "github.com/Aniket-508/openui-go/openui-lang"
+```
+
+## Stream a reply
+
+Push the model's text into a `Stream` as it arrives, and hand each program to a `Runtime`. Every chunk gives a valid tree to draw.
+
+```go
+func show(lib *openuilang.Library, deltas []string) *openuilang.Runtime {
+	stream := openuilang.NewStream(lib)
+	page := openuilang.NewRuntime(lib)
+	for _, delta := range deltas {
+		page.SetProgram(stream.Push(delta), true)
+		draw(page.Tree())
+	}
+	serve(page, page.SetProgram(stream.End(), false))
+	serve(page, page.EndStream()) // queries run from here on
+	return page
+}
+```
+
+`draw` is your renderer and `serve` carries out [effects](/runtime). Say the model sends this:
+
+```text counter.oui
+root = Stack([label, add])
+$count = 0
+label = Text("Clicked " + $count + " times")
+add = Button("Add", @Set($count, $count + 1))
+```
+
+With the [quickstart](/quickstart)'s library, the tree shows `Clicked 0 times`. A click on **Add** runs the button's plan with `Runtime.Act` and the text reads `Clicked 1 times`. The state lives in the reply, so this needs no Go code of its own and no second model call.
+
+<a class="pass not-prose" href="https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#pkg-examples">
+  <span class="label">Runnable examples on pkg.go.dev <span aria-hidden="true">→</span></span>
+  <span class="stub">Go</span>
+</a>
+
+## No I/O, no UI
+
+The runtime never calls a tool, opens a URL or talks to the model. Each call returns the effects your app carries out: fetch a tool result, send an event, wake up later, redraw. Which tools may run and where events go stays with the host.
+
+It implements OpenUI Lang 1.1 and passes all 59 official program fixtures and all 12 interaction fixtures, unmodified. A [differential test](/spec-coverage#differential-testing) runs the official TypeScript runtime next to it and compares the two.
+
+## Next steps
+
+- [Quickstart](/quickstart): a program that streams a reply and clicks a button.
+- [Stream a response](/streaming): partial programs and what shows mid-stream.
+- [Runtime and effects](/runtime): tools, events, forms and stored pages.
+- [Edit a response](/editing): apply a patch with only the changed statements.
+- [Check model output](/checking): validate a program and tell the model what to fix.
+- [System prompt](/system-prompt): teach a model your components.
+- [LibrarySpec](/library-spec): the components, and why property order matters.
+
+[Source on GitHub](https://github.com/Aniket-508/openui-go)

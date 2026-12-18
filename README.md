@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang"><b>API reference</b></a> ·
+  <a href="https://openui-go.vercel.app/">Docs</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#spec-coverage">Spec coverage</a> ·
   <a href="https://github.com/Aniket-508/openui-mygo">Native renderer</a>
@@ -180,7 +181,7 @@ flowchart LR
 ```
 
 - **Incremental.** `Stream` keeps the statements it has finished and re-parses only the unfinished tail, closing open strings and brackets to read it.
-- **Spec-timed.** Queries run and buttons act only after `EndStream`, as §4.6 requires. A stale query result is dropped, a failed mutation stops the rest of its action, and `@Set` reads the state at the moment it runs.
+- **Spec-timed.** Queries and mutations run only after `EndStream`, as §4.6 requires; renderers should keep action buttons disabled until then. A stale query result is dropped, a failed mutation stops the rest of its action, and `@Set` reads the state at the moment it runs.
 - **Effects, not side effects.** Fetches, events, wake-ups and redraws come back as values. The host decides which tools may run and where events go.
 
 ## Spec coverage
@@ -199,7 +200,7 @@ The [conformance test](openui-lang/conformance_test.go) runs every unmodified fi
 | Errors and recovery (§8) | 12 | | ✅ |
 | **Total** | **59** | **12** | **59 / 59 and 12 / 12** |
 
-The system prompt is compared byte for byte with lang-core's output for 11 option sets.
+The system prompt is compared byte for byte with lang-core's output for 10 option sets.
 
 <details>
 <summary><b>Differential testing against lang-core</b></summary>

@@ -1,0 +1,97 @@
+/* shadcn/ui neutral (zinc) tokens. Light only; the toggle is off. */
+:root {
+  --blume-background: #ffffff;
+  --blume-foreground: #09090b;
+  --blume-muted: #f4f4f5;
+  --blume-muted-foreground: #71717a;
+  --blume-border: #e4e4e7;
+  --blume-accent: #18181b;
+  --blume-accent-foreground: #fafafa;
+  --blume-code-background: #fafafa;
+  --blume-code-highlight: #f4f4f5;
+  --blume-code-highlight-border: #a1a1aa;
+  --blume-code-word: #e4e4e7;
+  --blume-code-word-border: #a1a1aa;
+  --blume-radius: .625rem;
+  --blume-content-width: 45rem;
+}
+
+::selection {
+  background: #e4e4e7;
+  color: #09090b;
+}
+
+[data-blume-header] {
+  border-bottom: 1px solid var(--blume-border);
+}
+
+[data-blume-header] a[href="/"] {
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: -.025em;
+  gap: .375rem;
+  white-space: nowrap;
+}
+
+[data-blume-header] a[href="/"] :is(img, svg) {
+  height: 1.5rem;
+}
+
+[data-blume-header] a[href^="https://pkg.go.dev"] {
+  display: inline-flex;
+  border-radius: .5rem;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / .05);
+}
+
+#blume-content :is(h1, h2, h3, h4) {
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+
+#blume-content h1 {
+  font-size: clamp(2.25rem, 4vw, 3rem);
+  line-height: 1.1;
+  text-wrap: balance;
+}
+
+#blume-content .pass {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 1.25rem 1.5rem;
+  margin-block: 1.5rem;
+  border: 1px solid var(--blume-border);
+  border-radius: .75rem;
+  background: var(--blume-background);
+  box-shadow: 0 1px 3px 0 rgb(0 0 0 / .1), 0 1px 2px -1px rgb(0 0 0 / .1);
+  color: var(--blume-foreground);
+  text-decoration: none;
+  line-height: 1.2;
+  transition: background-color .15s;
+}
+
+#blume-content .pass:is(:hover, :focus-visible) {
+  background: var(--blume-muted);
+}
+
+.pass .label {
+  flex: 1;
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+
+.pass .stub {
+  padding: .125rem .5rem;
+  border: 1px solid var(--blume-border);
+  border-radius: .375rem;
+  color: var(--blume-muted-foreground);
+  font: 500 .75rem/1.25rem var(--blume-font-body);
+}
+
+@media (max-width: 32rem) {
+  #blume-content .pass { padding-inline: 1rem; }
+  [data-blume-header] a[href="/"] { font-size: 1rem; gap: .25rem; }
+  [data-blume-header] a[href="/"] :is(img, svg) { height: 1.25rem; }
+  [data-blume-header] a[href^="https://pkg.go.dev"] { padding-inline: .625rem; font-size: .8rem; }
+}
