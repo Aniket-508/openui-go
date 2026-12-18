@@ -1,0 +1,4 @@
+# Check out with LF everywhere, so Windows sees the same bytes as Linux.
+* text=auto eol=lf
+# Fixtures and goldens are compared byte for byte: never convert them.
+**/testdata/** -text

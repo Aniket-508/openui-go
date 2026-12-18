@@ -86,6 +86,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: openui-go/go.mod
+          # The module has no dependencies, so there is nothing to cache.
+          cache: false
       - name: Build an app that imports the module
         run: |
           mkdir app && cd app
