@@ -6,7 +6,7 @@ Releases are prepared by [Knope](https://knope.tech) from the change files in
 
 ## 0.2.0 (2026-12-18)
 
-### Breaking Changes
+### Features
 
 #### `Program.Queries`, `Program.Mutations` and `IsReserved`
 
