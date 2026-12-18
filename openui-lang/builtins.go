@@ -166,6 +166,10 @@ func property(v Value, key string) Value {
 }
 
 func filter(items List, field, op string, value Value) List {
+	var needle string
+	if op == "contains" {
+		needle = textArg(value, "")
+	}
 	keep := func(item Value) bool {
 		v := item
 		if field != "" {
@@ -185,7 +189,7 @@ func filter(items List, field, op string, value Value) List {
 		case "<=":
 			return toNumber(v) <= toNumber(value)
 		case "contains":
-			return strings.Contains(textArg(v, ""), textArg(value, ""))
+			return strings.Contains(textArg(v, ""), needle)
 		}
 		return false
 	}

@@ -1,6 +1,7 @@
 package openuilang
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -138,5 +139,28 @@ func TestWriteMessage(t *testing.T) {
 	}
 	if got := WriteMessage(Message{Content: "x"}); got != "]]>openui:content\nx" {
 		t.Errorf("bare = %q", got)
+	}
+}
+
+// A Message written by encoding/json reads back the same.
+func TestMessageJSONRoundTrip(t *testing.T) {
+	attrs := NewMap(1)
+	attrs.Set("library", String("support@1.2.0"))
+	for _, m := range []Message{
+		{Content: "root = Stack([])", Context: jsonValue(t, `{"state":{"$tab":"a"},"n":[1,null]}`), Attributes: attrs, End: true},
+		{Content: "x", Context: String("raw"), Attributes: NewMap(0)},
+		{Content: "", Attributes: NewMap(0)},
+	} {
+		data, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back Message
+		if err := json.Unmarshal(data, &back); err != nil {
+			t.Fatalf("Unmarshal(%s): %v", data, err)
+		}
+		if back.Content != m.Content || !Equal(back.Context, m.Context) || !Equal(back.Attributes, m.Attributes) || back.End != m.End {
+			t.Errorf("%s read back as %+v", data, back)
+		}
 	}
 }

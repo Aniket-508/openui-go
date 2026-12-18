@@ -62,7 +62,7 @@ type Effect interface{ isEffect() }
 // FetchEffect asks the host to call Tool with Args, then to hand the answer
 // to [Runtime.Deliver] with ID. Statement is the Query or Mutation statement
 // that asked (spec §6.1, §6.2). Calls run concurrently; answers may come in
-// any order.
+// any order. Args is the host's: it shares nothing with the runtime.
 type FetchEffect struct {
 	ID        uint64
 	Statement string
@@ -92,7 +92,8 @@ func (RedrawEffect) isEffect() {}
 
 // Event is an action event for the host (spec §6.3; prompt.md §6.3):
 // "continue_conversation" from @ToAssistant or a default action, "open_url"
-// from @OpenUrl, or a library action's name.
+// from @OpenUrl, or a library action's name. Its Params and FormState are
+// the host's: they share nothing with the runtime or with another event.
 type Event struct {
 	Type string
 	// HumanFriendlyMessage is @ToAssistant's message or a default action's
@@ -153,7 +154,17 @@ type SavedRead struct {
 // §6.1, §6.2), and works out the tree to draw. It is synchronous and does
 // no I/O: each call returns the [Effect]s for the host to carry out.
 //
-// A Runtime is not safe for concurrent use.
+// Values handed in (to SetState, SetField, Deliver, Restore, or returned by
+// a [Function]) are kept as they are and must not be modified afterwards.
+// Values handed out (by Tree, State, Field, Snapshot, Actions, and in
+// effects) are copies the caller may modify.
+//
+// Each call evaluates within its own budget of steps (see the package's
+// limits); evaluation cut off for running out of it is reported by
+// [Runtime.Problems] until the next [Runtime.SetProgram].
+//
+// Make one with [NewRuntime]: the zero Runtime is not usable. A Runtime is
+// not safe for concurrent use.
 type Runtime struct {
 	// Functions implements the library's own functions by name. A function
 	// without one evaluates to null, as in lang-core.
@@ -163,19 +174,30 @@ type Runtime struct {
 	prog      *Program
 	streaming bool
 	store     store
-	queries   []*queryEntry
+	// queries are the registered queries in declaration order, and
+	// queryIDs the same by statement name.
+	queries  []*queryEntry
+	queryIDs map[string]*queryEntry
 	// cache holds fetched results by query key (tool, args and the $names
 	// the args read), shared by the queries asking the same.
-	cache     map[string]*cacheEntry
-	mutations []*mutationEntry
-	fetches   map[uint64]*fetch
-	lastID    uint64
-	saved     map[string]SavedRead
-	errors    []fieldError
-	// defaults holds the queries' defaults as last worked out; working is
-	// set while they are.
+	cache       map[string]*cacheEntry
+	mutations   []*mutationEntry
+	mutationIDs map[string]*mutationEntry
+	fetches     map[uint64]*fetch
+	// budget is what the current call may still evaluate; overrun reports
+	// that a call since the last SetProgram ran out.
+	budget  *budget
+	overrun bool
+	lastID  uint64
+	saved   map[string]SavedRead
+	errors  []fieldError
+	// defaults holds the queries' defaults of the program last synced,
+	// worked out on first read since the last round of syncQueries;
+	// readers holds by query name the indices of its queries reading the
+	// query's result.
 	defaults queryDefaults
-	working  bool
+	readers  map[string][]int
+	synced   *Program
 	// now is the latest time the host gave; wakeAt the wake time last
 	// asked for.
 	now, wakeAt time.Time
@@ -188,11 +210,14 @@ func NewRuntime(lib *Library) *Runtime {
 		lib = builtinLibrary()
 	}
 	return &Runtime{
-		lib:     lib,
-		prog:    emptyProgram(false),
-		store:   store{values: NewMap(0), pristine: make(map[string]bool)},
-		cache:   make(map[string]*cacheEntry),
-		fetches: make(map[uint64]*fetch),
+		lib:         lib,
+		prog:        emptyProgram(false),
+		store:       store{values: NewMap(0), pristine: make(map[string]bool)},
+		queryIDs:    make(map[string]*queryEntry),
+		cache:       make(map[string]*cacheEntry),
+		mutationIDs: make(map[string]*mutationEntry),
+		fetches:     make(map[uint64]*fetch),
+		budget:      newBudget(),
 	}
 }
 
@@ -374,7 +399,7 @@ func (r *Runtime) finish(fx *effects) []Effect {
 func (r *Runtime) flush(fx *effects) {
 	if fx.stateChanged {
 		fx.stateChanged = false
-		r.syncQueries(fx)
+		r.syncQueries(fx, nil)
 	}
 }
 
@@ -386,22 +411,24 @@ func (r *Runtime) SetProgram(p *Program, streaming bool) []Effect {
 	if p == nil {
 		p = emptyProgram(false)
 	}
+	r.budget, r.overrun = newBudget(), false
 	r.prog = p
 	r.streaming = streaming
 	r.store.initialize(p.State)
 	fx := effects{redraw: true}
 	r.syncMutations()
-	r.syncQueries(&fx)
+	r.syncQueries(&fx, nil)
 	return r.finish(&fx)
 }
 
 // EndStream reports that the stream ended: queries run now, never before
 // (spec §4.6, §6.1).
 func (r *Runtime) EndStream() []Effect {
+	r.budget = newBudget()
 	r.streaming = false
 	fx := effects{redraw: true}
 	r.syncMutations()
-	r.syncQueries(&fx)
+	r.syncQueries(&fx, nil)
 	return r.finish(&fx)
 }
 
@@ -416,22 +443,24 @@ func (r *Runtime) Deliver(id uint64, result Value, err error, now time.Time) []E
 		return nil
 	}
 	delete(r.fetches, id)
+	r.budget = newBudget()
 	r.now = now
 	var fx effects
 	if f.mutation {
 		r.settleMutation(id, f, result, err, &fx)
-	} else {
-		r.settleQuery(id, f, result, err, &fx)
-		// Queries reading this one run now, or again (spec §6.1).
-		r.syncQueries(&fx)
+	} else if users := r.settleQuery(id, f, result, err, &fx); len(users) > 0 {
+		// Queries reading these run now, or again (spec §6.1).
+		r.syncQueries(&fx, users)
 	}
 	return r.finish(&fx)
 }
 
-func (r *Runtime) settleQuery(id uint64, f *fetch, result Value, err error, fx *effects) {
+// settleQuery stores a query fetch's answer, returning the queries showing
+// it.
+func (r *Runtime) settleQuery(id uint64, f *fetch, result Value, err error, fx *effects) []*queryEntry {
 	c := r.cache[f.key]
 	if c == nil || c.inFlight != id {
-		return
+		return nil
 	}
 	c.inFlight = 0
 	fx.redraw = true
@@ -444,7 +473,7 @@ func (r *Runtime) settleQuery(id uint64, f *fetch, result Value, err error, fx *
 	if len(users) == 0 {
 		// Stale: every query asking this has moved on.
 		r.cleanup(f.key)
-		return
+		return nil
 	}
 	if err == nil {
 		c.data, c.has, c.failed, c.at = result, true, false, r.now
@@ -472,6 +501,7 @@ func (r *Runtime) settleQuery(id uint64, f *fetch, result Value, err error, fx *
 			}
 		}
 	}
+	return users
 }
 
 // queryProblem is a failed query fetch (spec §6.4, §8.2).
@@ -526,6 +556,7 @@ func mutationProblem(statement, tool string, err error) *Problem {
 // Tick reports the time: queries whose refresh interval is due fetch again
 // (spec §6.1). Call it at the time a [WakeEffect] asked for.
 func (r *Runtime) Tick(now time.Time) []Effect {
+	r.budget = newBudget()
 	r.now = now
 	var fx effects
 	for _, q := range r.queries {
@@ -553,6 +584,7 @@ func (r *Runtime) Tick(now time.Time) []Effect {
 // Refresh fetches every query again, as a refresh button does; a failed
 // one is retried. A query waiting on another stays waiting.
 func (r *Runtime) Refresh() []Effect {
+	r.budget = newBudget()
 	var fx effects
 	for _, q := range r.queries {
 		r.invalidate(q, &fx)
@@ -564,6 +596,7 @@ func (r *Runtime) Refresh() []Effect {
 // args read it run again. The runtime keeps v as it is and hands it out on
 // every read, so v must not be modified afterwards.
 func (r *Runtime) SetState(name string, v Value) []Effect {
+	r.budget = newBudget()
 	var fx effects
 	r.setState(name, v, &fx)
 	r.errors = slices.DeleteFunc(r.errors, func(e fieldError) bool { return e.binding == name })
@@ -577,9 +610,13 @@ func (r *Runtime) setState(name string, v Value, fx *effects) {
 	}
 }
 
-// Field returns the value of the field name in form, or at page level when
-// form is "" (spec §5.3).
+// Field returns a copy of the value of the field name in form, or at page
+// level when form is "" (spec §5.3).
 func (r *Runtime) Field(form, name string) Value {
+	return copyValue(r.field(form, name))
+}
+
+func (r *Runtime) field(form, name string) Value {
 	if form == "" {
 		return unwrapField(r.store.get(name))
 	}
@@ -596,6 +633,7 @@ func (r *Runtime) Field(form, name string) Value {
 // "". component is the input's kind, such as "input"; "" leaves
 // componentType out. It clears the field's validation error.
 func (r *Runtime) SetField(form, component, name string, v Value) []Effect {
+	r.budget = newBudget()
 	wrapped := NewMap(2)
 	wrapped.Set("value", v)
 	if component != "" {
@@ -639,6 +677,7 @@ func (r *Runtime) FieldError(form, name string) string {
 // submit control calls [Runtime.Validate] first and acts only when it
 // passes.
 func (r *Runtime) Act(label, form string, plan *Plan) []Effect {
+	r.budget = newBudget()
 	var fx effects
 	if plan == nil {
 		fx.add(EventEffect{r.event("continue_conversation", label, NewMap(0), form)})
@@ -666,7 +705,12 @@ type Action struct {
 // host to show or log a control's action before it runs. A nil plan, a
 // component's default action, has none.
 func (r *Runtime) Actions(plan *Plan) []Action {
-	return plan.actions(r.lib, r.eval)
+	r.budget = newBudget()
+	out := plan.actions(r.lib, r.eval)
+	for i := range out {
+		out[i].Args, _ = copyValue(out[i].Args).(List)
+	}
+	return out
 }
 
 // actions summarizes p's steps, working Set values out with eval.
@@ -789,17 +833,26 @@ func (r *Runtime) runMutation(statement string, rest []step, form string, fx *ef
 	m.settle("loading", nil, nil)
 	m.running = id
 	r.fetches[id] = &fetch{statement: statement, tool: m.tool, mutation: true, rest: rest, form: form}
-	fx.add(FetchEffect{ID: id, Statement: statement, Tool: m.tool, Args: args, Mutation: true})
+	fx.add(FetchEffect{ID: id, Statement: statement, Tool: m.tool, Args: copyValue(args), Mutation: true})
 	fx.redraw = true
 }
 
-// event builds a host event with the form state as of now (spec §6.3).
+// event builds a host event with the form state as of now (spec §6.3),
+// copying both, since params belong to a plan that may run again.
 func (r *Runtime) event(typ, message string, params *Map, form string) Event {
-	return Event{Type: typ, HumanFriendlyMessage: message, Params: params, FormName: form, FormState: r.formState(form)}
+	var c copier
+	return Event{
+		Type:                 typ,
+		HumanFriendlyMessage: message,
+		Params:               c.copy(params).(*Map),
+		FormName:             form,
+		FormState:            c.copy(r.formState(form)),
+	}
 }
 
 // formState is what an event carries: the form's fields, or outside a form
-// (or for a form with no field set yet) the whole store.
+// (or for a form with no field set yet) the whole store. It shares the
+// store's values.
 func (r *Runtime) formState(form string) Value {
 	if form != "" {
 		if data, ok := r.store.get(form).(*Map); ok {
@@ -808,7 +861,7 @@ func (r *Runtime) formState(form string) Value {
 			return out
 		}
 	}
-	return r.store.values.Clone()
+	return r.store.values
 }
 
 // Validate checks the fields of form, or the page-level fields outside any
@@ -828,7 +881,7 @@ func (r *Runtime) formState(form string) Value {
 // value prop when unset.
 func (r *Runtime) Validate(form string) []string {
 	r.errors = slices.DeleteFunc(r.errors, func(e fieldError) bool { return e.form == form })
-	root, _ := r.Tree()
+	root, _ := r.tree()
 	if root == nil {
 		return nil
 	}
@@ -868,7 +921,7 @@ func (r *Runtime) checkField(form, name string, el *Element, rules []rule) bool 
 	binding, bound := el.Prop("value").(Binding)
 	if bound {
 		value = unwrapField(r.store.get(string(binding)))
-	} else if value = r.Field(form, name); value == nil {
+	} else if value = r.field(form, name); value == nil {
 		value = el.Prop("value")
 	}
 	msg, failed := checkRules(value, rules)
@@ -880,22 +933,38 @@ func (r *Runtime) checkField(form, name string, el *Element, rules []rule) bool 
 
 // Tree works out the tree to draw with the current state and results, and
 // the runtime problems found doing so (spec §3, §8.2). It is nil when
-// nothing renders.
+// nothing renders. The tree is a copy: it shares nothing with the
+// [Program], the state store, the query results or an earlier tree.
 func (r *Runtime) Tree() (*Element, []Problem) {
-	e := evaluator{lib: r.lib, host: page{r}}
+	root, problems := r.tree()
+	if root == nil {
+		return nil, problems
+	}
+	return copyValue(root).(*Element), problems
+}
+
+// tree is Tree without the copy, for the runtime's own reading.
+func (r *Runtime) tree() (*Element, []Problem) {
+	b := newBudget()
+	e := newEvaluator(r.lib, page{r, b}, b)
 	root := e.evaluateRoot(r.prog)
-	return root, e.problems
+	return root, b.problems(e.problems)
 }
 
 // Problems returns every problem to report (spec §8): the parser's, the
 // runtime's, and failed queries and mutations. While streaming there are
-// none: they wait for the end.
+// none: they wait for the end. A call since the last
+// [Runtime.SetProgram] that ran out of its budget is reported once, as
+// too-large.
 func (r *Runtime) Problems() []Problem {
 	if r.streaming {
 		return nil
 	}
-	_, problems := r.Tree()
+	_, problems := r.tree()
 	out := slices.Concat(r.prog.Errors, problems)
+	if r.overrun && !slices.ContainsFunc(out, func(p Problem) bool { return p.Code == "too-large" }) {
+		out = append(out, tooLargeProblem())
+	}
 	for _, q := range r.queries {
 		if q.problem != nil {
 			out = append(out, *q.problem)
@@ -942,25 +1011,27 @@ func (r *Runtime) pending(q *queryEntry, seen []string) bool {
 
 // State returns a copy of the state store: the $names with their values,
 // and the form fields (spec §5.1, §5.3).
-func (r *Runtime) State() *Map { return r.store.values.Clone() }
+func (r *Runtime) State() *Map { return copyValue(r.store.values).(*Map) }
 
 // Snapshot returns what to keep with a stored page (prompt.md §7): the
 // state the user or an action wrote, not the declared defaults, so a later
-// edit's defaults still apply; and the query results read so far.
+// edit's defaults still apply; and the query results read so far. Both are
+// copies.
 func (r *Runtime) Snapshot() (state *Map, reads map[string]SavedRead) {
+	var c copier
 	state = NewMap(0)
 	for k, v := range r.store.values.All() {
 		if !r.store.pristine[k] {
-			state.Set(k, v)
+			state.Set(k, c.copy(v))
 		}
 	}
-	reads = maps.Clone(r.saved)
-	if reads == nil {
-		reads = make(map[string]SavedRead)
+	reads = make(map[string]SavedRead, len(r.saved)+len(r.queries))
+	for id, s := range r.saved {
+		reads[id] = SavedRead{Tool: s.Tool, Args: c.copy(s.Args), Value: c.copy(s.Value), At: s.At}
 	}
 	for _, q := range r.queries {
-		if c := r.cache[q.key]; c != nil && c.has {
-			reads[q.id] = SavedRead{Tool: q.tool, Args: fetchArgs(q.args), Value: c.data, At: c.at}
+		if e := r.cache[q.key]; e != nil && e.has {
+			reads[q.id] = SavedRead{Tool: q.tool, Args: c.copy(fetchArgs(q.args)), Value: c.copy(e.data), At: e.at}
 		}
 	}
 	return state, reads
@@ -970,6 +1041,7 @@ func (r *Runtime) Snapshot() (state *Map, reads map[string]SavedRead) {
 // state goes over the declared defaults (spec §5.1), and each saved read
 // shows until its query answers.
 func (r *Runtime) Restore(state *Map, reads map[string]SavedRead) []Effect {
+	r.budget = newBudget()
 	fx := effects{redraw: true}
 	for k, v := range state.All() {
 		r.setState(k, v, &fx)
@@ -978,16 +1050,20 @@ func (r *Runtime) Restore(state *Map, reads map[string]SavedRead) []Effect {
 	return r.finish(&fx)
 }
 
-// page is the runtime as the evaluator's host.
-type page struct{ r *Runtime }
+// page is the runtime as the evaluator's host, evaluating what it works
+// out on a read, a query's defaults, within b.
+type page struct {
+	r *Runtime
+	b *budget
+}
 
 // state reads a $name; a form field reads as its value.
 func (p page) state(name string) Value { return unwrapField(p.r.store.get(name)) }
 
 // result reads a mutation as {status, data, error} and a query as its
-// latest result, or its defaults before the first (spec §6.1, §6.2). An
-// unregistered statement, such as any while the first stream runs, reads
-// null.
+// latest result, or its defaults before the first (spec §6.1, §6.2). A
+// statement of no program synced yet, such as any while the first stream
+// runs, reads null.
 func (p page) result(name string) Value {
 	r := p.r
 	if m := r.mutation(name); m != nil {
@@ -1001,10 +1077,7 @@ func (p page) result(name string) Value {
 			return s.Value
 		}
 	}
-	if r.working {
-		return r.defaults.get(r.prog.queries, name, r.eval)
-	}
-	return r.defaults[name]
+	return r.defaults.get(name, func(n node) Value { return newEvaluator(r.lib, p, p.b).eval(n, false) })
 }
 
 // queryDefaults holds the queries' defaults (spec §6.1), each worked out
@@ -1015,35 +1088,46 @@ func (p page) result(name string) Value {
 // a loop of defaults reads null, as a reference that closes a cycle does
 // (spec §2.3); lang-core's conformance runner recurses there until its
 // stack overflows.
-type queryDefaults map[string]Value
+type queryDefaults struct {
+	queries []queryInfo
+	// at indexes queries by name.
+	at     map[string]int
+	values map[string]Value
+}
+
+func newQueryDefaults(queries []queryInfo) queryDefaults {
+	d := queryDefaults{
+		queries: queries,
+		at:      make(map[string]int, len(queries)),
+		values:  make(map[string]Value, len(queries)),
+	}
+	for i := range queries {
+		d.at[queries[i].id] = i
+	}
+	return d
+}
 
 // get returns the defaults of query id, working them out with eval on the
-// first read. A statement that is no query reads null.
-func (d queryDefaults) get(queries []queryInfo, id string, eval func(node) Value) Value {
-	if v, ok := d[id]; ok {
+// first read since they were last forgotten. A statement that is no query
+// reads null.
+func (d queryDefaults) get(id string, eval func(node) Value) Value {
+	if v, ok := d.values[id]; ok {
 		return v
 	}
-	i := slices.IndexFunc(queries, func(q queryInfo) bool { return q.id == id })
-	if i < 0 {
+	i, ok := d.at[id]
+	if !ok {
 		return nil
 	}
 	// Set first: a read from within them closes a loop.
-	d[id] = nil
-	v := eval(queries[i].defaults)
-	d[id] = v
+	d.values[id] = nil
+	v := eval(d.queries[i].defaults)
+	d.values[id] = v
 	return v
 }
 
-// workOutDefaults works out every query's defaults afresh, with the
-// current state and results, before the queries are applied.
-func (r *Runtime) workOutDefaults(infos []queryInfo) {
-	r.defaults = make(queryDefaults, len(infos))
-	r.working = true
-	for i := range infos {
-		r.defaults.get(infos, infos[i].id, r.eval)
-	}
-	r.working = false
-}
+// forget drops the defaults worked out: the state or the results they read
+// may have changed.
+func (d queryDefaults) forget() { clear(d.values) }
 
 func (p page) function(name string, args *Map) (Value, error) {
 	fn := p.r.Functions[name]
@@ -1054,33 +1138,22 @@ func (p page) function(name string, args *Map) (Value, error) {
 }
 
 // eval evaluates an expression of the program with the current state and
-// results. Its problems are dropped, as lang-core drops those outside a
-// prop.
+// results, within the current call's budget. Its problems are dropped, as
+// lang-core drops those outside a prop.
 func (r *Runtime) eval(n node) Value {
 	if n == nil {
 		return nil
 	}
-	e := evaluator{lib: r.lib, host: page{r}}
-	return e.eval(n, false)
+	v := newEvaluator(r.lib, page{r, r.budget}, r.budget).eval(n, false)
+	if r.budget.exhausted() {
+		r.overrun = true
+	}
+	return v
 }
 
-func (r *Runtime) query(id string) *queryEntry {
-	for _, q := range r.queries {
-		if q.id == id {
-			return q
-		}
-	}
-	return nil
-}
+func (r *Runtime) query(id string) *queryEntry { return r.queryIDs[id] }
 
-func (r *Runtime) mutation(id string) *mutationEntry {
-	for _, m := range r.mutations {
-		if m.id == id {
-			return m
-		}
-	}
-	return nil
-}
+func (r *Runtime) mutation(id string) *mutationEntry { return r.mutationIDs[id] }
 
 // shown is the cache entry whose result a query shows: its current key's,
 // else while that loads the previous key's. It is nil before any.
@@ -1104,8 +1177,16 @@ func (r *Runtime) syncMutations() {
 		return
 	}
 	infos := r.prog.mutations
+	declared := make(map[string]bool, len(infos))
+	for _, info := range infos {
+		declared[info.id] = true
+	}
 	r.mutations = slices.DeleteFunc(r.mutations, func(m *mutationEntry) bool {
-		return !slices.ContainsFunc(infos, func(info mutationInfo) bool { return info.id == m.id })
+		if declared[m.id] {
+			return false
+		}
+		delete(r.mutationIDs, m.id)
+		return true
 	})
 	for _, info := range infos {
 		tool := ""
@@ -1117,6 +1198,7 @@ func (r *Runtime) syncMutations() {
 			m = &mutationEntry{id: info.id, tool: tool}
 			m.settle("idle", nil, nil)
 			r.mutations = append(r.mutations, m)
+			r.mutationIDs[m.id] = m
 		case m.tool != tool:
 			m.tool, m.problem = tool, nil
 			m.settle("idle", nil, nil)
@@ -1125,57 +1207,77 @@ func (r *Runtime) syncMutations() {
 }
 
 // syncQueries registers the program's queries and fetches each whose tool
-// or args changed (spec §6.1). A query reading another is worked out again
-// when the result it read changes, a bounded number of rounds.
-func (r *Runtime) syncQueries(fx *effects) {
+// or args changed (spec §6.1). It works out every query, or with changed
+// set, only those reading the results of the queries in it, which a fetch
+// answered. A query reading another is worked out again when the result
+// that one shows changes, a bounded number of rounds.
+func (r *Runtime) syncQueries(fx *effects, changed []*queryEntry) {
 	if r.streaming {
 		return
 	}
 	infos := r.prog.queries
-	r.dropQueries(infos)
-	reads := make([][]*cacheEntry, len(infos))
-	for round := 0; round <= len(infos); round++ {
-		changed := false
+	if r.synced != r.prog {
+		r.synced = r.prog
+		r.dropQueries(infos)
+		r.defaults = newQueryDefaults(infos)
+		r.readers = make(map[string][]int)
 		for i := range infos {
-			q := &infos[i]
-			if round > 0 && (len(q.waitsFor) == 0 || slices.Equal(reads[i], r.reads(q, nil))) {
+			for _, id := range infos[i].waitsFor {
+				r.readers[id] = append(r.readers[id], i)
+			}
+		}
+	}
+	readers := r.readers
+	dirty := make([]bool, len(infos))
+	if changed == nil {
+		for i := range dirty {
+			dirty[i] = true
+		}
+	}
+	for _, q := range changed {
+		for _, i := range readers[q.id] {
+			dirty[i] = true
+		}
+	}
+	next := make([]bool, len(infos))
+	for round := 0; round <= len(infos) && slices.Contains(dirty, true); round++ {
+		// The defaults may read results the last round changed.
+		r.defaults.forget()
+		for i := range infos {
+			if !dirty[i] {
 				continue
 			}
-			if !changed {
-				// The defaults may read results the last round changed.
-				r.workOutDefaults(infos)
+			info := &infos[i]
+			var before *cacheEntry
+			if q := r.query(info.id); q != nil {
+				before = r.shown(q)
 			}
-			reads[i] = r.reads(q, reads[i][:0])
-			r.applyQuery(q, fx)
-			changed = true
+			q := r.applyQuery(info, fx)
+			if r.shown(q) != before {
+				for _, j := range readers[info.id] {
+					next[j] = true
+				}
+			}
 		}
-		if !changed {
-			return
-		}
+		dirty, next = next, dirty
+		clear(next)
 	}
-}
-
-// reads lists the entries whose results the queries q waits for show.
-func (r *Runtime) reads(q *queryInfo, out []*cacheEntry) []*cacheEntry {
-	for _, id := range q.waitsFor {
-		var c *cacheEntry
-		if dep := r.query(id); dep != nil {
-			c = r.shown(dep)
-		}
-		out = append(out, c)
-	}
-	return out
 }
 
 // dropQueries unregisters the queries the program no longer has.
 func (r *Runtime) dropQueries(infos []queryInfo) {
+	declared := make(map[string]bool, len(infos))
+	for i := range infos {
+		declared[infos[i].id] = true
+	}
 	var dropped []*queryEntry
 	r.queries = slices.DeleteFunc(r.queries, func(q *queryEntry) bool {
-		gone := !slices.ContainsFunc(infos, func(info queryInfo) bool { return info.id == q.id })
-		if gone {
-			dropped = append(dropped, q)
+		if declared[q.id] {
+			return false
 		}
-		return gone
+		dropped = append(dropped, q)
+		delete(r.queryIDs, q.id)
+		return true
 	})
 	for _, q := range dropped {
 		r.cleanup(q.key)
@@ -1187,8 +1289,9 @@ func (r *Runtime) dropQueries(infos []queryInfo) {
 const maxRefresh = 100 * 365 * 24 * time.Hour
 
 // applyQuery works q out with the current state and results, and fetches
-// it when nothing is cached or in flight for its key.
-func (r *Runtime) applyQuery(info *queryInfo, fx *effects) {
+// it when nothing is cached or in flight for its key. It returns the
+// registered query.
+func (r *Runtime) applyQuery(info *queryInfo, fx *effects) *queryEntry {
 	tool := ""
 	if info.tool != nil {
 		tool = toString(r.eval(info.tool))
@@ -1206,6 +1309,7 @@ func (r *Runtime) applyQuery(info *queryInfo, fx *effects) {
 	if q == nil {
 		q = &queryEntry{id: info.id}
 		r.queries = append(r.queries, q)
+		r.queryIDs[q.id] = q
 	} else if q.key != key {
 		// The result shown stays until the new key's arrives (spec §6.1):
 		// the old key's, or when that has none yet, the one shown already.
@@ -1227,7 +1331,7 @@ func (r *Runtime) applyQuery(info *queryInfo, fx *effects) {
 		return dep == nil || r.shown(dep) == nil
 	})
 	if q.waiting {
-		return
+		return q
 	}
 	c := r.cache[key]
 	if c == nil || !c.has && !c.failed && c.inFlight == 0 {
@@ -1242,6 +1346,7 @@ func (r *Runtime) applyQuery(info *queryInfo, fx *effects) {
 			q.next = r.now.Add(interval)
 		}
 	}
+	return q
 }
 
 // queryKey identifies what a query asks: its tool, its args and the values
@@ -1253,7 +1358,7 @@ func (r *Runtime) queryKey(tool string, args Value, deps []string) string {
 	if len(deps) > 0 {
 		values := NewMap(len(deps))
 		for _, name := range deps {
-			values.Set(name, page{r}.state(name))
+			values.Set(name, page{r, r.budget}.state(name))
 		}
 		b = append(b, 0)
 		b = appendStable(b, values)
@@ -1317,7 +1422,7 @@ func (r *Runtime) startFetch(q *queryEntry, fx *effects) {
 	r.lastID++
 	c.inFlight = r.lastID
 	r.fetches[r.lastID] = &fetch{statement: q.id, key: q.key, tool: q.tool}
-	fx.add(FetchEffect{ID: r.lastID, Statement: q.id, Tool: q.tool, Args: fetchArgs(q.args)})
+	fx.add(FetchEffect{ID: r.lastID, Statement: q.id, Tool: q.tool, Args: copyValue(fetchArgs(q.args))})
 	fx.redraw = true
 }
 

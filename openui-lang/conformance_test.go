@@ -27,10 +27,11 @@ type fixtureHost struct {
 	p        *Program
 	lib      *Library
 	defaults queryDefaults
+	budget   *budget
 }
 
 func newFixtureHost(p *Program, lib *Library) fixtureHost {
-	return fixtureHost{p, lib, queryDefaults{}}
+	return fixtureHost{p, lib, newQueryDefaults(p.queries), newBudget()}
 }
 
 func (h fixtureHost) state(name string) Value {
@@ -44,9 +45,8 @@ func (h fixtureHost) result(name string) Value {
 			return mutationResult("idle", nil, nil)
 		}
 	}
-	return h.defaults.get(h.p.queries, name, func(n node) Value {
-		e := evaluator{lib: h.lib, host: h}
-		return e.eval(n, false)
+	return h.defaults.get(name, func(n node) Value {
+		return newEvaluator(h.lib, h, h.budget).eval(n, false)
 	})
 }
 
@@ -62,17 +62,14 @@ func (fixtureHost) function(name string, args *Map) (Value, error) {
 // from JSON, and its evaluated tree.
 func fixtureSummary(p *Program, lib *Library) (map[string]any, *Element) {
 	h := newFixtureHost(p, lib)
-	e := evaluator{lib: lib, host: h}
+	e := newEvaluator(lib, h, h.budget)
 	tree := e.evaluateRoot(p)
-	ev := func(n node) Value {
-		e := evaluator{lib: lib, host: h}
-		return e.eval(n, false)
-	}
+	ev := func(n node) Value { return newEvaluator(lib, h, h.budget).eval(n, false) }
 	var root Value
 	if tree != nil {
 		root = summarizeValue(tree, lib, ev)
 	}
-	problems := slices.Concat(p.Errors, e.problems)
+	problems := slices.Concat(p.Errors, h.budget.problems(e.problems))
 	errs := make(List, len(problems))
 	objects := make(List, len(problems))
 	for i := range problems {

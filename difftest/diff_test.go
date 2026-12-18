@@ -160,7 +160,7 @@ func (e *env) batch(t *testing.T, text string) {
 
 func (e *env) stream(t *testing.T, chunks []string) {
 	t.Helper()
-	want, err := e.o.Stream(chunks)
+	want, err := streamWant(e.o, chunks)
 	text := strings.Join(chunks, "")
 	e.compare(t, "stream "+quoteAll(chunks), text, want, err, func() *ol.Program {
 		s := ol.NewStream(e.lib)

@@ -121,7 +121,8 @@ func ParseLibrary(data []byte) (*Library, error) {
 	if err != nil {
 		return nil, fmt.Errorf("openuilang: reading library: %w", err)
 	}
-	return NewLibrary(spec)
+	// Nothing else holds spec: no copy is needed.
+	return newLibrary(spec)
 }
 
 // NewLibrary reads a LibrarySpec (prompt.md §2): an object with id, version,
@@ -133,7 +134,15 @@ func ParseLibrary(data []byte) (*Library, error) {
 // Like lang-core's createLibrary it fails when root names no component, or
 // when a function or action reuses the name of a built-in, a component or
 // another call (prompt.md §3.1).
+//
+// The library keeps a copy of spec: modifying spec afterwards does not
+// change it.
 func NewLibrary(spec Value) (*Library, error) {
+	return newLibrary(copyValue(spec))
+}
+
+// newLibrary is NewLibrary on a spec nothing else holds.
+func newLibrary(spec Value) (*Library, error) {
 	top, ok := spec.(*Map)
 	if !ok {
 		return nil, errors.New("openuilang: library spec is not a JSON object")
@@ -372,8 +381,8 @@ func (l *Library) Version() string { return l.version }
 // Root returns the root component's name, or "" when the library has none.
 func (l *Library) Root() string { return l.root }
 
-// Spec returns the LibrarySpec as read.
-func (l *Library) Spec() Value { return l.spec }
+// Spec returns a copy of the LibrarySpec as read.
+func (l *Library) Spec() Value { return copyValue(l.spec) }
 
 // ComponentNames returns the component names in the order the library
 // declares them.

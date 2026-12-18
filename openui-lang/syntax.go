@@ -14,6 +14,8 @@ type rawStatement struct {
 	// start and end are byte offsets: the name, and the newline or end of
 	// text that closes the statement.
 	start, end int
+	// endTok is the index of the token at end.
+	endTok int
 }
 
 // splitStatements returns the statements in toks, which end with tokEOF as
@@ -48,6 +50,7 @@ func splitStatements(toks []token) []rawStatement {
 			tokens: withoutNewlines(toks[from:pos:pos]),
 			start:  head.start,
 			end:    toks[pos].start,
+			endTok: pos,
 		})
 	}
 }

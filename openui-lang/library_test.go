@@ -234,3 +234,29 @@ func TestIsReserved(t *testing.T) {
 		}
 	}
 }
+
+// A Library keeps its own copy of the spec: neither the spec handed to
+// NewLibrary nor the one Spec returns changes it.
+func TestLibraryOwnsItsSpec(t *testing.T) {
+	spec := jsonValue(t, `{
+		"$defs": {"Text": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+		"functions": {"Up": {"params": {"type": "object", "properties": {"s": {"type": "string"}}}}}
+	}`)
+	lib, err := NewLibrary(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint := lib.signatureHint("Text")
+	mapField(mapField(spec.(*Map), "$defs"), "Text").Delete("properties")
+	mapField(mapField(mapField(spec.(*Map), "functions"), "Up"), "params").Set("type", String("array"))
+	mapField(lib.Spec().(*Map), "$defs").Delete("Text")
+	if got := lib.signatureHint("Text"); got != hint || hint == "" {
+		t.Errorf("hint = %q, want %q", got, hint)
+	}
+	if _, ok := mapField(lib.Spec().(*Map), "$defs").Get("Text"); !ok {
+		t.Error("deleting from Spec() changed the library")
+	}
+	if got := stringField(asMap(lib.function("Up").paramsSchema), "type"); got != "object" {
+		t.Errorf("Up params type = %q", got)
+	}
+}

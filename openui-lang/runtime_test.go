@@ -3,6 +3,7 @@ package openuilang
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -300,7 +301,7 @@ func TestStaleQueryResultDiscarded(t *testing.T) {
 
 // rows returns how many rows query t shows.
 func rows(rt *Runtime) int {
-	v, _ := page{rt}.result("t").(*Map).Get("rows")
+	v, _ := page{rt, newBudget()}.result("t").(*Map).Get("rows")
 	l, _ := v.(List)
 	return len(l)
 }
@@ -704,5 +705,121 @@ func TestEventJSON(t *testing.T) {
 	e := Event{Type: "open_url", Params: params, FormState: NewMap(0)}
 	if got, want := eventJSON(t, e), `{"type":"open_url","humanFriendlyMessage":"","params":{"url":"https://openui.com"},"formState":{}}`; got != want {
 		t.Errorf("got %s\nwant %s", got, want)
+	}
+}
+
+// An answer works out again only the queries reading the query answered,
+// not every query: a chain of n queries, each waiting for the one before,
+// costs a constant number of steps per answer.
+func TestAnswerReappliesOnlyReaders(t *testing.T) {
+	const n = 200
+	lib := fixtureLibrary(t)
+	var b strings.Builder
+	b.WriteString("root = Stack([Text(\"x\")])\nq0 = Query(\"t0\", {}, null)\n")
+	for k := 1; k < n; k++ {
+		fmt.Fprintf(&b, "q%d = Query(\"t%d\", {x: q%d.v}, null)\n", k, k, k-1)
+	}
+	rt := NewRuntime(lib)
+	queue := fetches(rt.SetProgram(Parse(b.String(), lib), false))
+	answered, steps := 0, 0
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		if want := fmt.Sprintf("q%d", answered); f.Statement != want {
+			t.Fatalf("fetch for %s, want %s", f.Statement, want)
+		}
+		result := NewMap(1)
+		result.Set("v", Number(answered))
+		answered++
+		queue = append(queue, fetches(rt.Deliver(f.ID, result, nil, t0))...)
+		steps += rt.budget.steps
+	}
+	if answered != n {
+		t.Fatalf("answered %d fetches, want %d", answered, n)
+	}
+	if steps > 20*n {
+		t.Errorf("answering %d chained queries took %d steps, want them linear in n", n, steps)
+	}
+}
+
+func BenchmarkAnswerQueryChain(b *testing.B) {
+	const n = 400
+	lib := loadFixtureLibrary(b)
+	var src strings.Builder
+	src.WriteString("root = Stack([Text(\"x\")])\nq0 = Query(\"t\", {}, {v: 0})\n")
+	for k := 1; k < n; k++ {
+		fmt.Fprintf(&src, "q%d = Query(\"t\", {x: q%d.v}, {v: 0})\n", k, k-1)
+	}
+	p := Parse(src.String(), lib)
+	for b.Loop() {
+		rt := NewRuntime(lib)
+		queue := fetches(rt.SetProgram(p, false))
+		for i := 0; len(queue) > 0; i++ {
+			f := queue[0]
+			result := NewMap(1)
+			result.Set("v", Number(i))
+			queue = append(queue[1:], fetches(rt.Deliver(f.ID, result, nil, t0))...)
+		}
+	}
+}
+
+// What the runtime hands out is the host's to modify: it shares nothing
+// with the Program, the store, another call's result or another Runtime.
+func TestHandedOutValuesAreCopies(t *testing.T) {
+	lib := fixtureLibrary(t)
+	p := Parse(`root = Stack([t, b])
+t = Text("a=" + $o.a)
+b = Button("Go", @ToAssistant("hi", {o: $o}))
+q = Query("list", {o: $o}, {rows: []})
+$o = {a: 1}`, lib)
+	rt := NewRuntime(lib)
+	set := func(v Value) {
+		t.Helper()
+		m, ok := v.(*Map)
+		if !ok {
+			t.Fatalf("%s is no object", MarshalJSON(v))
+		}
+		m.Set("a", Number(99))
+		m.Delete("rows")
+	}
+	get := func(v Value, key string) Value {
+		v, _ = v.(*Map).Get(key)
+		return v
+	}
+
+	set(get(onlyFetch(t, rt.SetProgram(p, false)).Args, "o"))
+	set(get(rt.State(), "$o"))
+	tree, _ := rt.Tree()
+	tree.Props.Set("children", List{})
+	pg := testPage{t, rt}
+	ev := events(pg.click("b", ""))[0]
+	set(get(get(ev.Params, "context"), "o"))
+	set(get(ev.FormState, "$o"))
+
+	if got := pg.show("t"); got != `"a=1"` {
+		t.Errorf("tree shows %s, want \"a=1\"", got)
+	}
+	if v, _ := p.State.Get("$o"); !Equal(v, jsonValue(t, `{"a": 1}`)) {
+		t.Errorf("the Program's $o = %s", MarshalJSON(v))
+	}
+	again := events(pg.click("b", ""))[0]
+	if got := string(MarshalJSON(again.Params)); got != `{"context":{"o":{"a":1}}}` {
+		t.Errorf("second event's params = %s", got)
+	}
+
+	// A root with nothing left to work out is still not the Program's.
+	static := Parse(`root = Stack([Text("x")])`, lib)
+	first := NewRuntime(lib)
+	first.SetProgram(static, false)
+	mine, _ := first.Tree()
+	if mine == static.Root {
+		t.Fatal("Tree returned the Program's root")
+	}
+	mine.Props.Set("children", List{})
+	second := NewRuntime(lib)
+	second.SetProgram(static, false)
+	theirs, _ := second.Tree()
+	if got := string(MarshalJSON(theirs)); !strings.Contains(got, `"x"`) {
+		t.Errorf("another Runtime's tree = %s", got)
 	}
 }

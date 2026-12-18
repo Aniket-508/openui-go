@@ -230,8 +230,17 @@ func toNumber(v Value) float64 {
 	return 0
 }
 
+// maxString bounds the text evaluation builds, in bytes. JavaScript engines
+// bound a string's length too (V8 near 2^29 UTF-16 units) and throw past
+// it; this bound is far lower, so that a few lines doubling a string, or a
+// list joined as text that holds the same big list many times over, cannot
+// take gigabytes. Past it, evaluation reports a too-large problem.
+const maxString = 1 << 20
+
 // toString is String(v): null is "null" and a list joins its elements with
-// commas, writing null elements as "".
+// commas, writing null elements as "". A list's text is cut off once longer
+// than maxString bytes, so it is longer than maxString exactly when it was
+// cut off.
 func toString(v Value) string {
 	switch v := v.(type) {
 	case nil:
@@ -243,18 +252,64 @@ func toString(v Value) string {
 	case String:
 		return string(v)
 	case List:
-		var b strings.Builder
-		for i, item := range v {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			if item != nil {
-				b.WriteString(toString(item))
-			}
-		}
-		return b.String()
+		return string(appendText(nil, v, maxString))
 	}
 	return "[object Object]"
+}
+
+// appendText appends String(v) to b, stopping once b is longer than limit
+// bytes.
+func appendText(b []byte, v Value, limit int) []byte {
+	if len(b) > limit {
+		return b
+	}
+	items, ok := v.(List)
+	if !ok {
+		s := toString(v)
+		return append(b, s[:min(len(s), limit+1-len(b))]...)
+	}
+	for i, item := range items {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		if item != nil {
+			b = appendText(b, item, limit)
+		}
+		if len(b) > limit {
+			break
+		}
+	}
+	return b
+}
+
+// objectEqual is obj == p for an object and a number or a string: String(obj)
+// compared with p. It writes only as much of the text as could match: one
+// byte more than a string p, and for a number p none of a list's text,
+// since only a list holding at most one element at every level reads as a
+// number: any other's text holds a comma.
+func objectEqual(obj, p Value) bool {
+	if s, ok := p.(String); ok {
+		return string(appendText(nil, obj, len(s))) == string(s)
+	}
+	for {
+		items, ok := obj.(List)
+		if !ok {
+			break
+		}
+		switch len(items) {
+		case 0:
+			// "" reads as 0.
+			return looseEqual(String(""), p)
+		case 1:
+			obj = items[0]
+			if obj == nil {
+				return looseEqual(String(""), p)
+			}
+		default:
+			return false
+		}
+	}
+	return looseEqual(String(toString(obj)), p)
 }
 
 // truthy is ToBoolean.
@@ -305,11 +360,11 @@ func looseEqual(a, b Value) bool {
 	// One side is an object: compare its string form with the primitive.
 	switch a.(type) {
 	case Number, String:
-		return isObject(b) && looseEqual(a, String(toString(b)))
+		return isObject(b) && objectEqual(b, a)
 	}
 	switch b.(type) {
 	case Number, String:
-		return isObject(a) && looseEqual(String(toString(a)), b)
+		return isObject(a) && objectEqual(a, b)
 	}
 	return sameObject(a, b)
 }

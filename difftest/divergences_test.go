@@ -7,14 +7,15 @@ import (
 	"strings"
 
 	"github.com/Aniket-508/openui-go/difftest/fixture"
+	"github.com/Aniket-508/openui-go/difftest/oracle"
 	ol "github.com/Aniket-508/openui-go/openui-lang"
 )
 
 // The accepted divergences from lang-core, in one place. Each is a case
-// where lang-core shows JavaScript internals or duck typing and openuilang
-// keeps the spec's values. reconcile rewrites the oracle's summary only at
-// the values where a divergence shows, so everything around them is still
-// compared.
+// where lang-core shows JavaScript internals or duck typing, or breaks an
+// explicit spec rule, and openuilang keeps the spec's values. reconcile
+// rewrites the oracle's summary only at the values where a divergence
+// shows, so everything around them is still compared.
 //
 //   - duckSteps: lang-core's Action([...]) takes any object with a `type`
 //     key as a step, so an element in the list (type "element") or data such
@@ -71,6 +72,17 @@ import (
 //     is false in lang-core and true here) is read as ours where ours is a
 //     scalar too, and an oracle array that ours is an in-order part of, or
 //     a reordering of, is read as ours.
+//   - streamEnd: the spec requires a stream's end to equal a batch parse of
+//     the whole text (spec §4), and lang-core's stream parser breaks that
+//     in three ways: the end of the stream leaves a pending redefinition
+//     that needed closing behind the earlier statement (spec §4, rule 7
+//     completes it), its byte scanner splits statements where the batch
+//     tokenizer does not (as in `A=\n$?`, whose stray $ the tokenizer
+//     skips; spec §1.4 requires the same boundaries), and it closes the
+//     pending statement alone, not what the whole text left open, so
+//     brackets mismatched across statements leave the batch parse
+//     incomplete and the stream not. Where the oracle's stream differs
+//     from its batch parse, a stream is compared with the batch parse.
 //   - stateRefLeak: lang-core evaluates a query's defaults without the
 //     schema context, so a $name given to a bindable prop of a component in
 //     them stays raw AST, {k: "StateRef", n: "$name"}. openuilang evaluates
@@ -82,6 +94,25 @@ import (
 // no identity), and the upstream runner builds a new object for each read
 // of a query's defaults or a mutation's result, so `q == q` is false
 // there, where openuilang, like lang-core's query manager, keeps one.
+
+// streamWant summarizes what a stream of chunks is compared with
+// (streamEnd): the oracle's stream, or its batch parse of the whole text
+// where the two differ.
+func streamWant(o *oracle.Oracle, chunks []string) ([]byte, error) {
+	stream, err := o.Stream(chunks)
+	if err != nil {
+		return nil, err
+	}
+	batch, err := o.Program(strings.Join(chunks, ""))
+	if err != nil {
+		return nil, err
+	}
+	diffs, err := fixture.Diff(batch, stream)
+	if err != nil || diffs != nil {
+		return batch, err
+	}
+	return stream, nil
+}
 
 // reconcile rewrites the oracle's summary want against ours, got, for the
 // divergences above. text is the program.

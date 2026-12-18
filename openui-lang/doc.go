@@ -62,15 +62,33 @@
 //
 // Programs are model output and are treated as untrusted. Nothing panics on
 // any input, and a program past a limit is cut off with a "too-deep" or
-// "too-large" [Problem] instead of failing: expressions nest at most 64
-// levels deep, a parsed program at most 200 levels and 200,000 nodes with
-// references followed, and evaluation takes at most 1,000,000 steps.
-// [ParseJSON] rejects JSON nested deeper than 256 levels. lang-core has
-// none of these limits; no fixture comes near them.
+// "too-large" [Problem] instead of failing: what is left evaluates to null.
+// The limits:
+//
+//   - Expressions nest at most 64 levels deep, and a parsed program at most
+//     200 levels and 200,000 nodes with references followed.
+//   - Each call evaluates within one budget of 1,000,000 steps, shared by
+//     everything it evaluates: [Parse] and each [Stream] chunk (all state
+//     defaults together), [Check] (those and the tree), each [Runtime] call
+//     that changes the page or runs an action, and each [Runtime.Tree]. A
+//     call that ran out reports it; for the Runtime, [Runtime.Problems]
+//     does. An expression node is a step; a built-in costs a
+//     step per element of its list, and @Sort n log n more; a value handed
+//     out as stored, such as a $name's or a query's, costs a step per value
+//     in it, a list held twice counted twice; text costs a step per 64
+//     bytes.
+//   - Text built by + is at most 1 MiB; a list joined as text is cut off
+//     past it.
+//   - [ParseJSON] rejects JSON nested deeper than 256 levels.
+//
+// lang-core has none of these limits; no fixture comes near them.
 //
 // # Concurrency
 //
-// A [Library] is immutable and may be shared by any number of goroutines. A
-// [Program] is not modified after it is returned. A [Stream] or [Runtime]
-// holds the state of one response and is not safe for concurrent use.
+// A [Library] is immutable, holding its own copy of its spec, and may be
+// shared by any number of goroutines. A [Program] is not modified after it
+// is returned, and may be shared by any number of goroutines and Runtimes:
+// what a Runtime hands out are copies. A [Stream] or [Runtime] holds the
+// state of one response and is not safe for concurrent use; make each with
+// its constructor.
 package openuilang

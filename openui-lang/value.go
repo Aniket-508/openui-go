@@ -103,6 +103,42 @@ func (m *Map) Set(key string, v Value) {
 	m.vals[key] = v
 }
 
+// add sets key to v as Set does, except that a new array index goes last:
+// call order once all keys are added. Building an object of n index keys
+// this way takes n log n, where Set, keeping the indices in order on every
+// insert, takes n² for keys written in descending order.
+func (m *Map) add(key string, v Value) {
+	if _, ok := m.vals[key]; !ok {
+		m.keys = append(m.keys, key)
+	}
+	m.vals[key] = v
+}
+
+// order puts the keys added with add in own-property order: the array
+// indices first in numeric order, then the others as added.
+func (m *Map) order() {
+	slices.SortStableFunc(m.keys, func(a, b string) int {
+		i, aIndex := arrayIndex(a)
+		j, bIndex := arrayIndex(b)
+		switch {
+		case aIndex && bIndex:
+			return cmp.Compare(i, j)
+		case aIndex:
+			return -1
+		case bIndex:
+			return 1
+		}
+		return 0
+	})
+	m.indices = 0
+	for _, k := range m.keys {
+		if _, ok := arrayIndex(k); !ok {
+			break
+		}
+		m.indices++
+	}
+}
+
 // arrayIndex reports whether k is an ECMAScript array index: the canonical
 // decimal form of an integer below 2^32-1.
 func arrayIndex(k string) (uint32, bool) {
@@ -160,6 +196,83 @@ func (m *Map) Clone() *Map {
 		out.Set(k, v)
 	}
 	return out
+}
+
+// copyValue returns a deep copy of v: its lists, objects and components
+// are new, and its plans, which nothing outside the package can modify,
+// are shared.
+func copyValue(v Value) Value {
+	var c copier
+	return c.copy(v)
+}
+
+// copier deep-copies values, copying a list, object or component held in
+// several places once: the copy holds it the same way (sameObject), and a
+// value holding the same list many times over copies in the time of its
+// distinct parts. One copier makes one copy of several values that may
+// share parts.
+type copier struct {
+	seen map[any]Value
+}
+
+// listID is a list's identity (sameObject): its backing array and length.
+type listID struct {
+	first *Value
+	n     int
+}
+
+func (c *copier) copy(v Value) Value {
+	var key any
+	switch v := v.(type) {
+	case List:
+		if v == nil {
+			return List(nil)
+		}
+		if len(v) == 0 {
+			return List{}
+		}
+		key = listID{&v[0], len(v)}
+	case *Map:
+		if v == nil {
+			return (*Map)(nil)
+		}
+		key = v
+	case *Element:
+		if v == nil {
+			return (*Element)(nil)
+		}
+		key = v
+	default:
+		return v
+	}
+	if out, ok := c.seen[key]; ok {
+		return out
+	}
+	if c.seen == nil {
+		c.seen = make(map[any]Value)
+	}
+	switch v := v.(type) {
+	case List:
+		out := make(List, len(v))
+		c.seen[key] = out
+		for i, item := range v {
+			out[i] = c.copy(item)
+		}
+		return out
+	case *Map:
+		out := &Map{keys: slices.Clone(v.keys), vals: make(map[string]Value, len(v.vals)), indices: v.indices}
+		c.seen[key] = out
+		for k, item := range v.vals {
+			out.vals[k] = c.copy(item)
+		}
+		return out
+	default:
+		el := v.(*Element)
+		out := *el
+		c.seen[key] = &out
+		out.Props, _ = c.copy(el.Props).(*Map)
+		return &out
+	}
 }
 
 // Element is a component instance: its type and named props.

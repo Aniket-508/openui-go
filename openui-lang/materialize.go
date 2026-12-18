@@ -1,5 +1,7 @@
 package openuilang
 
+import "slices"
+
 // Materializing a program (spec §2.3, §8.2): one pass over each statement's
 // syntax that resolves references (finding cycles and orphans), names
 // component and call args, checks them against the library and turns
@@ -19,48 +21,146 @@ const (
 	maxSize = 200_000
 )
 
-// memoKey names a statement materialized as a value or as an expression.
+// memoMode is how a statement is materialized.
+type memoMode uint8
+
+const (
+	asValue memoMode = iota
+	asExpr
+	// asDeclaration is a state default or the args of a Query or Mutation.
+	asDeclaration
+)
+
+// memoKey names a statement materialized one way. scope is the statement
+// its problems name when that is not itself: the entry, for a state
+// default.
 type memoKey struct {
-	name string
-	expr bool
+	name  string
+	mode  memoMode
+	scope string
 }
 
-// memoEntry is a materialized statement and the size it cost.
+// memoEntry is a materialized statement, with what materializing it did
+// beyond its result, so that a later build of a stream can do it again
+// without materializing.
 type memoEntry struct {
 	value Value
 	node  node
-	size  int
+	// size is the nodes it cost, those of the statements it references
+	// included; own leaves those out.
+	size, own int
+	// deep is how much deeper than its start it went, references followed.
+	deep int
+	// steps are its problems and references, in order.
+	steps []memoStep
+	// done reports that every statement it reached is completed, so that it
+	// holds for the later builds of a stream.
+	done bool
+	// build is the last build that reported its problems.
+	build int
+}
+
+// memoStep is problems a statement reported, or a reference it resolved.
+type memoStep struct {
+	problems []Problem
+	ref      string
+	expr     bool
+}
+
+// memoCache holds the statements a program materialized, a stream's across
+// its builds: completed statements are materialized once, which keeps a
+// long stream linear.
+type memoCache struct {
+	entries map[memoKey]*memoEntry
+	build   int
+}
+
+func newMemoCache() *memoCache {
+	return &memoCache{entries: make(map[memoKey]*memoEntry)}
+}
+
+// recording collects a statement's memo steps while it is materialized.
+type recording struct {
+	steps []memoStep
+	// mark is the first problem not in steps yet.
+	mark int
+	// refSize is the nodes its references cost.
+	refSize int
+	// done reports that every statement reached so far is completed.
+	done bool
+}
+
+// flush adds the problems reported since the last step.
+func (r *recording) flush(errors []Problem) {
+	if len(errors) > r.mark {
+		// A copy: the program's Errors are the caller's to change.
+		r.steps = append(r.steps, memoStep{problems: slices.Clone(errors[r.mark:])})
+		r.mark = len(errors)
+	}
 }
 
 // materializer holds one program's materialization pass.
 type materializer struct {
-	syms map[string]node
-	lib  *Library
-	rep  report
+	stmts *statements
+	// index holds the positions of the completed statements by name.
+	index map[string]int
+	lib   *Library
+	rep   report
 	// unresolved lists references that named no statement, or a statement
 	// being materialized (a cycle), in the order met.
 	unresolved []string
-	// unreached holds the value statements not reached yet from the entry:
-	// the orphans, once the pass is done.
-	unreached map[string]bool
-	visiting  map[string]bool
+	// reached marks the statements, by position, that a reference reached:
+	// the value statements left out, the entry aside, are the orphans.
+	reached  []bool
+	visiting map[string]bool
 	// memo materializes a statement used many times once, so it costs its
-	// size once and reports its problems once.
-	memo  map[memoKey]memoEntry
+	// size once and reports its problems once; local does for those that
+	// reach a pending statement, which change from build to build.
+	memo  *memoCache
+	local map[memoKey]*memoEntry
+	// rec records the statement being materialized.
+	rec   *recording
 	depth int
+	// reach is the greatest depth met since the statement being
+	// materialized started.
+	reach int
 	size  int
 	// cut reports that a limit stopped the pass; it is reported once.
 	cut bool
 }
 
-func newMaterializer(syms map[string]node, lib *Library, partial bool) *materializer {
+// newMaterializer starts a build of stmts, whose completed statements index
+// holds, keeping memo for the next build.
+func newMaterializer(stmts *statements, index map[string]int, lib *Library, partial bool, memo *memoCache) *materializer {
+	memo.build++
 	return &materializer{
-		syms:      syms,
-		lib:       lib,
-		rep:       report{lib: lib, partial: partial},
-		unreached: make(map[string]bool),
-		visiting:  make(map[string]bool),
-		memo:      make(map[memoKey]memoEntry),
+		stmts:    stmts,
+		index:    index,
+		lib:      lib,
+		rep:      report{lib: lib, partial: partial},
+		reached:  make([]bool, stmts.len),
+		visiting: make(map[string]bool),
+		memo:     memo,
+	}
+}
+
+// lookup returns the statement named name and its position.
+func (m *materializer) lookup(name string) (statement, int, bool) {
+	if j := slices.IndexFunc(m.stmts.pending, func(s statement) bool { return s.id == name }); j >= 0 {
+		return m.stmts.pending[j], m.stmts.at[j], true
+	}
+	i, ok := m.index[name]
+	if !ok {
+		return statement{}, 0, false
+	}
+	return m.stmts.done[i], i, true
+}
+
+// dependsOn notes that the statement being recorded reaches one that is
+// completed or not.
+func (m *materializer) dependsOn(completed bool) {
+	if m.rec != nil && !completed {
+		m.rec.done = false
 	}
 }
 
@@ -75,6 +175,7 @@ func (m *materializer) cutOff(is issue) {
 // limit.
 func (m *materializer) enter(cost int) bool {
 	m.size += cost
+	m.reach = max(m.reach, m.depth)
 	if m.size > maxSize {
 		m.cutOff(tooLarge{})
 		return false
@@ -95,10 +196,26 @@ func (m *materializer) within(id string, f func()) {
 }
 
 // resolve materializes the statement a reference names, as an expression
-// when expr is set, else as a value. A reference to a Query or Mutation
-// statement is a result for the runtime to read (spec §6.1).
+// when expr is set, else as a value, and records the reference for the
+// statement being materialized.
 func (m *materializer) resolve(name string, expr bool) (Value, node) {
-	target, ok := m.syms[name]
+	rec := m.rec
+	if rec == nil {
+		return m.resolveIn(name, expr)
+	}
+	rec.flush(m.rep.errors)
+	size := m.size
+	v, n := m.resolveIn(name, expr)
+	rec.steps = append(rec.steps, memoStep{ref: name, expr: expr})
+	rec.refSize += m.size - size
+	rec.mark = len(m.rep.errors)
+	return v, n
+}
+
+// resolveIn is resolve. A reference to a Query or Mutation statement is a
+// result for the runtime to read (spec §6.1).
+func (m *materializer) resolveIn(name string, expr bool) (Value, node) {
+	target, pos, ok := m.lookup(name)
 	if !ok || m.visiting[name] {
 		m.unresolved = append(m.unresolved, name)
 		if expr {
@@ -106,47 +223,143 @@ func (m *materializer) resolve(name string, expr bool) (Value, node) {
 		}
 		return nil, nil
 	}
-	delete(m.unreached, name)
-	if c, ok := target.(callNode); ok && isReserved(c.name) {
+	m.reached[pos] = true
+	if c, ok := target.expr.(callNode); ok && isReserved(c.name) {
+		m.dependsOn(m.stmts.completed(pos))
 		n := resultNode{name: name, mutation: c.name == "Mutation"}
 		if expr {
 			return nil, n
 		}
 		return exprValue{n}, nil
 	}
-	key := memoKey{name, expr}
-	if e, ok := m.memo[key]; ok {
-		// A reuse costs what the first materialization did, so shared
-		// references cannot grow the tree unseen.
-		if !m.enter(e.size) {
-			if expr {
-				return nil, nullNode{}
-			}
-			return nil, nil
-		}
-		return e.value, e.node
+	mode := asValue
+	if expr {
+		mode = asExpr
 	}
+	key := memoKey{name: name, mode: mode}
+	if v, n, ok := m.recall(key); ok {
+		return v, n
+	}
+	f := m.begin(pos)
 	m.visiting[name] = true
-	sizeBefore, unresolvedBefore := m.size, len(m.unresolved)
+	prev := m.rep.current
+	m.rep.current = name
 	var v Value
 	var n node
-	m.within(name, func() {
-		if expr {
-			n = m.expr(target, nil)
-			return
-		}
-		v = m.value(target)
+	if expr {
+		n = m.expr(target.expr, nil)
+	} else {
+		v = m.value(target.expr)
 		if el, ok := v.(*Element); ok {
 			v = withStatement(el, name)
 		}
-	})
+	}
+	m.rep.current = prev
 	delete(m.visiting, name)
+	m.finish(key, f, v, n)
+	return v, n
+}
+
+// recall returns the statement key names, materialized earlier in this
+// build, or by an earlier one, which it does again, unless a limit could
+// stop it this time.
+func (m *materializer) recall(key memoKey) (Value, node, bool) {
+	if e := m.local[key]; e != nil {
+		v, n := m.reuse(key, e)
+		return v, n, true
+	}
+	e := m.memo.entries[key]
+	switch {
+	case e == nil:
+		return nil, nil, false
+	case e.build == m.memo.build:
+		v, n := m.reuse(key, e)
+		return v, n, true
+	case m.size+e.size <= maxSize && m.depth+e.deep < maxDepth:
+		v, n := m.replay(e)
+		return v, n, true
+	}
+	return nil, nil, false
+}
+
+// frame is the pass's state as a statement starts being materialized.
+type frame struct {
+	outer             *recording
+	reach, size, miss int
+}
+
+// begin starts materializing the statement at position pos, recording
+// what it does.
+func (m *materializer) begin(pos int) frame {
+	f := frame{outer: m.rec, reach: m.reach, size: m.size, miss: len(m.unresolved)}
+	m.rec = &recording{mark: len(m.rep.errors), done: m.stmts.completed(pos)}
+	m.reach = m.depth
+	return f
+}
+
+// finish keeps the statement materialized as key, to v and n, since f.
+func (m *materializer) finish(key memoKey, f frame, v Value, n node) {
+	rec := m.rec
+	rec.flush(m.rep.errors)
+	e := &memoEntry{
+		value: v, node: n,
+		size: m.size - f.size, own: m.size - f.size - rec.refSize,
+		deep:  m.reach - m.depth,
+		steps: rec.steps, done: rec.done, build: m.memo.build,
+	}
+	m.rec, m.reach = f.outer, max(f.reach, m.reach)
+	m.dependsOn(e.done)
 	// A result that met a cycle or an unresolved name depends on the path
 	// taken to it.
-	if len(m.unresolved) == unresolvedBefore && !m.cut {
-		m.memo[key] = memoEntry{v, n, m.size - sizeBefore}
+	if len(m.unresolved) == f.miss && !m.cut {
+		if e.done {
+			m.memo.entries[key] = e
+		} else {
+			if m.local == nil {
+				m.local = make(map[memoKey]*memoEntry)
+			}
+			m.local[key] = e
+		}
 	}
-	return v, n
+}
+
+// reuse returns a statement materialized earlier in this build. A reuse
+// costs what the first materialization did, so shared references cannot
+// grow the tree unseen.
+func (m *materializer) reuse(key memoKey, e *memoEntry) (Value, node) {
+	m.dependsOn(e.done)
+	ok := m.enter(e.size)
+	m.reach = max(m.reach, m.depth+e.deep)
+	if !ok {
+		if key.mode == asExpr {
+			return nil, nullNode{}
+		}
+		return nil, nil
+	}
+	return e.value, e.node
+}
+
+// replay does again what materializing a completed statement did in an
+// earlier build: its problems reported, its references resolved, its size
+// counted. With no limit in reach, materializing it again would do the
+// same.
+func (m *materializer) replay(e *memoEntry) (Value, node) {
+	outer := m.rec
+	m.rec = nil
+	for _, s := range e.steps {
+		if s.problems != nil {
+			m.rep.errors = append(m.rep.errors, s.problems...)
+		} else {
+			m.resolve(s.ref, s.expr)
+		}
+	}
+	m.rec = outer
+	m.size += e.own
+	m.reach = max(m.reach, m.depth+e.deep)
+	if !m.cut {
+		e.build = m.memo.build
+	}
+	return e.value, e.node
 }
 
 // withStatement tags el with the statement it was written as. An element

@@ -9,10 +9,10 @@ import (
 // evalExpr evaluates a lone expression with no state and no results.
 func evalExpr(t *testing.T, src string) Value {
 	t.Helper()
-	m := newMaterializer(map[string]node{}, builtinLibrary(), false)
+	m := newMaterializer(&statements{}, nil, builtinLibrary(), false, newMemoCache())
 	n := m.expr(parseExpression(tokenize(src)), nil)
-	e := evaluator{lib: builtinLibrary(), host: newFixtureHost(emptyProgram(false), builtinLibrary())}
-	return e.eval(n, false)
+	h := newFixtureHost(emptyProgram(false), builtinLibrary())
+	return newEvaluator(h.lib, h, h.budget).eval(n, false)
 }
 
 func TestEvalJSSemantics(t *testing.T) {
@@ -27,6 +27,16 @@ func TestEvalJSSemantics(t *testing.T) {
 		{`null + 1`, Number(1)},
 		{`"n" + [1, null, 2]`, String("n1,,2")},
 		{`"5" == 5`, Bool(true)},
+		{`[1, 2] == "1,2"`, Bool(true)},
+		{`[1, 2] == "1,"`, Bool(false)},
+		{`"1,2,3" == [1, [2, 3]]`, Bool(true)},
+		{`[[5]] == 5`, Bool(true)},
+		{`[" 7 "] == 7`, Bool(true)},
+		{`[] == 0`, Bool(true)},
+		{`[null] == 0`, Bool(true)},
+		{`[[]] == ""`, Bool(true)},
+		{`[1, 2] == 1`, Bool(false)},
+		{`{a: "x"}[["a"]]`, String("x")},
 		{`null == false`, Bool(false)},
 		{`true && "x"`, String("x")},
 		{`0 || "y"`, String("y")},
@@ -75,7 +85,8 @@ func TestEvalRuntimeErrorSite(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.src, func(t *testing.T) {
 			p := Parse(tt.src, lib)
-			e := evaluator{lib: lib, host: newFixtureHost(p, lib)}
+			h := newFixtureHost(p, lib)
+			e := newEvaluator(lib, h, h.budget)
 			if e.evaluateRoot(p) == nil {
 				t.Fatal("nothing rendered")
 			}
@@ -118,15 +129,17 @@ func TestEvalStepBudget(t *testing.T) {
 	src := "$l = " + list + "\nroot = Stack([Text(@Count(@Each($l, a, @Each($l, b, a))))])"
 	lib := loadFixtureLibrary(t)
 	p := Parse(src, lib)
-	e := evaluator{lib: lib, host: newFixtureHost(p, lib)}
+	h := newFixtureHost(p, lib)
+	e := newEvaluator(lib, h, h.budget)
 	e.evaluateRoot(p)
+	problems := h.budget.problems(e.problems)
 	n := 0
-	for _, pr := range e.problems {
+	for _, pr := range problems {
 		if pr.Code == "too-large" {
 			n++
 		}
 	}
 	if n != 1 {
-		t.Errorf("too-large reported %d times, want once: %+v", n, e.problems)
+		t.Errorf("too-large reported %d times, want once: %+v", n, problems)
 	}
 }

@@ -1,6 +1,7 @@
 package openuilang
 
 import (
+	"encoding/json"
 	"strings"
 	"unicode/utf8"
 )
@@ -29,6 +30,32 @@ type Message struct {
 	Attributes *Map `json:"attributes"`
 	// End reports an end line after the content: the stream finished.
 	End bool `json:"end"`
+}
+
+// UnmarshalJSON reads a message as encoding/json writes it, its context
+// with [ParseJSON]. Missing attributes read as none.
+func (m *Message) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Content    string          `json:"content"`
+		Context    json.RawMessage `json:"context"`
+		Attributes *Map            `json:"attributes"`
+		End        bool            `json:"end"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var ctx Value
+	if raw.Context != nil {
+		var err error
+		if ctx, err = ParseJSON(raw.Context); err != nil {
+			return err
+		}
+	}
+	if raw.Attributes == nil {
+		raw.Attributes = NewMap(0)
+	}
+	*m = Message{Content: raw.Content, Context: ctx, Attributes: raw.Attributes, End: raw.End}
+	return nil
 }
 
 // section is one marker's part of a message.

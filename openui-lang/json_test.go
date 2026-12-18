@@ -1,6 +1,8 @@
 package openuilang
 
 import (
+	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -70,4 +72,54 @@ func TestFromGo(t *testing.T) {
 func nanValue() float64 {
 	zero := 0.0
 	return zero / zero
+}
+
+// Array-index keys go first in numeric order however they are written,
+// the others after them as written; a repeated key keeps its first place.
+func TestParseJSONOrdersIndexKeys(t *testing.T) {
+	v, err := ParseJSON([]byte(`{"b": 1, "10": 2, "a": 3, "2": 4, "01": 5, "b": 6, "4294967295": 7, "0": 8}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(MarshalJSON(v)), `{"0":8,"2":4,"10":2,"b":6,"a":3,"01":5,"4294967295":7}`; got != want {
+		t.Errorf("got %s\nwant %s", got, want)
+	}
+	m := v.(*Map)
+	m.Set("1", Bool(true))
+	if got := strings.Join(m.Keys(), ","); got != "0,1,2,10,b,a,01,4294967295" {
+		t.Errorf("keys after Set = %s", got)
+	}
+}
+
+// An object of index keys in descending order reads in n log n: Set's
+// sorted insert made it quadratic.
+func BenchmarkParseJSONDescendingIndexKeys(b *testing.B) {
+	var src strings.Builder
+	src.WriteByte('{')
+	for i := 80_000; i > 0; i-- {
+		if i < 80_000 {
+			src.WriteByte(',')
+		}
+		src.WriteString(`"` + strconv.Itoa(i) + `":1`)
+	}
+	src.WriteByte('}')
+	data := []byte(src.String())
+	for b.Loop() {
+		if _, err := ParseJSON(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestMapUnmarshalJSON(t *testing.T) {
+	var m Map
+	if err := json.Unmarshal([]byte(`{"z": 1, "2": [true], "a": {"b": null}}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(MarshalJSON(&m)); got != `{"2":[true],"z":1,"a":{"b":null}}` {
+		t.Errorf("got %s", got)
+	}
+	if err := json.Unmarshal([]byte(`[1]`), &m); err == nil {
+		t.Error("a list read as an object")
+	}
 }

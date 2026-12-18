@@ -2,6 +2,7 @@ package openuilang
 
 import (
 	"errors"
+	"iter"
 	"slices"
 )
 
@@ -54,35 +55,129 @@ func parseStatements(text string) []statement {
 	return out
 }
 
-// stmtTable holds statements by name in the order first declared. A later
-// statement of the same name replaces the earlier one in its place (spec
-// §2.1), as a JavaScript Map's set does.
+// stmtTable collects statements by name in the order first declared. A
+// later statement of the same name replaces the earlier one in its place
+// (spec §2.1), as a JavaScript Map's set does. A stream adds its completed
+// statements to one as they arrive.
 type stmtTable struct {
-	order []string
-	byID  map[string]statement
+	list  []statement
+	index map[string]int
+	// shared reports that programs hold list, so a replacement copies it.
+	shared bool
+	// states lists the $names the statements read, each once, in the order
+	// met, once seen is made: a replacement drops both, to be met again.
+	states []string
+	seen   map[string]bool
 }
 
-func (t *stmtTable) set(s statement) {
-	if t.byID == nil {
-		t.byID = make(map[string]statement)
+// set adds s, reporting whether it replaced a statement.
+func (t *stmtTable) set(s statement) bool {
+	if i, ok := t.index[s.id]; ok {
+		if t.shared {
+			t.list, t.shared = slices.Clone(t.list), false
+		}
+		t.list[i] = s
+		t.states, t.seen = nil, nil
+		return true
 	}
-	if _, ok := t.byID[s.id]; !ok {
-		t.order = append(t.order, s.id)
+	if t.index == nil {
+		t.index = make(map[string]int)
 	}
-	t.byID[s.id] = s
+	t.index[s.id] = len(t.list)
+	t.list = append(t.list, s)
+	if t.seen != nil {
+		t.meetStates(s)
+	}
+	return false
 }
 
 func (t *stmtTable) has(id string) bool {
-	_, ok := t.byID[id]
+	_, ok := t.index[id]
 	return ok
 }
 
-func (t *stmtTable) clone() stmtTable {
-	out := stmtTable{order: slices.Clone(t.order), byID: make(map[string]statement, len(t.byID))}
-	for k, v := range t.byID {
-		out.byID[k] = v
+// stateNames returns the $names the statements read, each once, in the
+// order met.
+func (t *stmtTable) stateNames() []string {
+	if t.seen == nil {
+		t.seen = make(map[string]bool)
+		for _, s := range t.list {
+			t.meetStates(s)
+		}
 	}
-	return out
+	return t.states
+}
+
+func (t *stmtTable) meetStates(s statement) {
+	walk(s.expr, func(n node) {
+		if x, ok := n.(stateNode); ok && !t.seen[x.name] {
+			t.seen[x.name] = true
+			t.states = append(t.states, x.name)
+		}
+	})
+}
+
+// with returns t's statements with pending laid over them. Later changes
+// to t leave them alone.
+func (t *stmtTable) with(pending []statement) statements {
+	t.shared = true
+	n := len(t.list)
+	s := statements{done: t.list[:n:n], len: n}
+	for _, p := range pending {
+		if j := slices.IndexFunc(s.pending, func(q statement) bool { return q.id == p.id }); j >= 0 {
+			s.pending[j] = p
+			continue
+		}
+		at, ok := t.index[p.id]
+		if !ok {
+			at = s.len
+			s.len++
+		}
+		s.pending = append(s.pending, p)
+		s.at = append(s.at, at)
+	}
+	return s
+}
+
+// statements are a program's statements in the order first declared: the
+// completed ones, which the programs of a stream share, and the pending
+// ones laid over them, each in the place of the completed one of its name
+// or after them all.
+type statements struct {
+	done    []statement
+	pending []statement
+	// at holds each pending statement's position.
+	at  []int
+	len int
+}
+
+// get returns the statement at position i.
+func (s *statements) get(i int) statement {
+	if j := slices.Index(s.at, i); j >= 0 {
+		return s.pending[j]
+	}
+	return s.done[i]
+}
+
+// all yields the statements with their positions.
+func (s *statements) all() iter.Seq2[int, statement] {
+	return func(yield func(int, statement) bool) {
+		for i := range s.len {
+			if !yield(i, s.get(i)) {
+				return
+			}
+		}
+	}
+}
+
+// completed reports that the statement at position i is a completed one.
+func (s *statements) completed(i int) bool {
+	return i < len(s.done) && !slices.Contains(s.at, i)
+}
+
+// replaces reports a pending statement in the place of a completed one.
+func (s *statements) replaces() bool {
+	return slices.ContainsFunc(s.at, func(at int) bool { return at < len(s.done) })
 }
 
 // queryInfo is a materialized `name = Query(tool, args, defaults,
@@ -104,13 +199,20 @@ type mutationInfo struct {
 
 // Program is a parsed OpenUI Lang program (spec §2): the tree to render
 // and what went wrong. Parse and [Stream] return one; it is not modified
-// afterwards.
+// afterwards. Its values are shared with the other programs of its stream,
+// so they are only to be read.
 type Program struct {
 	// Root is the entry's component tree before evaluation (spec §2.2), or
-	// nil when nothing renders or only the runtime can pick the entry.
+	// nil when nothing renders or only the runtime can pick the entry. A
+	// prop that only the runtime can work out ($name, a query result, an
+	// operator or a built-in call) holds a value of an unexported type,
+	// which MarshalJSON writes as null: render the tree [Runtime.Tree]
+	// returns, which holds only the documented [Value] types.
 	Root *Element
 	// Incomplete reports text that ended inside a string or a bracket, which
-	// was closed to parse it (spec §4).
+	// was closed to parse it (spec §4). Text with nothing left once
+	// prepared (spec §1.2), such as "" or only comments, is incomplete too,
+	// as in lang-core.
 	Incomplete bool
 	// Unresolved lists the references that name no statement, or that close
 	// a cycle (spec §2.3), in the order met.
@@ -130,12 +232,18 @@ type Program struct {
 	// cycles lists the queries that read each other's results (spec §6.1):
 	// they never run.
 	cycles []string
-	stmts  stmtTable
+	stmts  statements
 }
 
 // StatementNames returns the program's statement names in the order first
 // declared.
-func (p *Program) StatementNames() []string { return slices.Clone(p.stmts.order) }
+func (p *Program) StatementNames() []string {
+	out := make([]string, 0, p.stmts.len)
+	for _, s := range p.stmts.all() {
+		out = append(out, s.id)
+	}
+	return out
+}
 
 // Queries returns the names of the program's Query statements (spec §6.1),
 // in declaration order.
@@ -170,6 +278,12 @@ func Parse(text string, lib *Library) *Program {
 	if lib == nil {
 		lib = builtinLibrary()
 	}
+	return parse(text, lib, newBudget())
+}
+
+// parse is Parse with the budget its state defaults share: Check goes on
+// spending it on the root.
+func parse(text string, lib *Library, b *budget) *Program {
 	prepared := prepare(text)
 	if prepared == "" {
 		return emptyProgram(true)
@@ -183,7 +297,7 @@ func Parse(text string, lib *Library) *Program {
 	for _, s := range list {
 		t.set(s)
 	}
-	return build(t, incomplete, lib, nil)
+	return build(&t, nil, nil, incomplete, lib, newMemoCache(), b)
 }
 
 // partialRef is a $name ending streamed text, which may still grow ($d of
@@ -203,47 +317,43 @@ func componentCall(n node) (string, bool) {
 	return c.name, true
 }
 
-// pickEntry returns the entry statement (spec §2.2): root, else the first
-// value statement that calls the root component, which is a fallback.
-func pickEntry(t *stmtTable, rootName string) (id string, fallback, ok bool) {
-	if t.has("root") {
-		return "root", false, true
+// pickEntry returns the position of the entry statement (spec §2.2): root,
+// else the first value statement that calls the root component, which is a
+// fallback.
+func (m *materializer) pickEntry() (pos int, fallback, ok bool) {
+	if _, pos, ok := m.lookup("root"); ok {
+		return pos, false, true
 	}
-	for _, id := range t.order {
-		s := t.byID[id]
+	rootName := m.lib.Root()
+	for i, s := range m.stmts.all() {
 		if name, ok := componentCall(s.expr); ok && s.kind == stmtValue && name == rootName {
-			return id, true, true
+			return i, true, true
 		}
 	}
-	return "", false, false
+	return 0, false, false
 }
 
-// build materializes the statements of t into a program (spec §2.2–§2.4).
-func build(t stmtTable, incomplete bool, lib *Library, partial *partialRef) *Program {
-	entry, fallback, hasEntry := pickEntry(&t, lib.Root())
-	syms := make(map[string]node, len(t.byID))
-	for id, s := range t.byID {
-		syms[id] = s.expr
-	}
-	m := newMaterializer(syms, lib, incomplete)
-	for _, id := range t.order {
-		if t.byID[id].kind == stmtValue && (!hasEntry || id != entry) {
-			m.unreached[id] = true
-		}
-	}
-	p := &Program{Incomplete: incomplete, stmts: t}
-	m.rep.current = entry
+// build materializes t's statements, with pending laid over them, into a
+// program (spec §2.2–§2.4). memo keeps what earlier builds of a stream
+// materialized; the state defaults share b.
+func build(t *stmtTable, pending []statement, partial *partialRef, incomplete bool, lib *Library, memo *memoCache, b *budget) *Program {
+	p := &Program{Incomplete: incomplete, stmts: t.with(pending)}
+	m := newMaterializer(&p.stmts, t.index, lib, incomplete, memo)
+	entryPos, fallback, hasEntry := m.pickEntry()
+	var entry statement
 	if hasEntry {
-		switch v := m.value(syms[entry]).(type) {
+		entry = p.stmts.get(entryPos)
+		m.rep.current = entry.id
+		switch v := m.value(entry.expr).(type) {
 		case *Element:
-			p.Root = withStatement(v, entry)
+			p.Root = withStatement(v, entry.id)
 		case exprValue:
 			if containsComponent(v.node) {
 				p.rootExpr = v.node
 			}
 		}
 	}
-	p.State = m.declarations(p, &t)
+	p.State = m.declarations(p, b)
 	for _, cycle := range queryCycles(p.queries) {
 		for _, id := range cycle {
 			if !slices.Contains(p.cycles, id) {
@@ -252,14 +362,14 @@ func build(t stmtTable, incomplete bool, lib *Library, partial *partialRef) *Pro
 		}
 		m.within(cycle[0], func() { m.rep.push("Query", "", queryCycle{cycle}) })
 	}
-	autoDeclare(p.State, &t, partial)
+	autoDeclare(p.State, t, &p.stmts, partial)
 
-	m.rep.current = entry
+	m.rep.current = entry.id
 	root := lib.Root()
 	switch {
 	case !hasEntry:
 		m.rep.push(root, "", noRoot{noRootMissing})
-	case p.Root == nil && p.rootExpr == nil && !resolvesToComponent(syms[entry], syms):
+	case p.Root == nil && p.rootExpr == nil && !m.resolvesToComponent(entry.expr):
 		m.rep.push(root, "", noRoot{noRootNotComponent})
 	case fallback && p.Root != nil:
 		m.rep.push(root, "", noRoot{noRootFallback})
@@ -267,9 +377,9 @@ func build(t stmtTable, incomplete bool, lib *Library, partial *partialRef) *Pro
 		m.rep.push(root, "", noRoot{noRootMissing})
 	}
 	if hasEntry {
-		for _, id := range t.order {
-			if m.unreached[id] {
-				p.Orphans = append(p.Orphans, id)
+		for i, s := range p.stmts.all() {
+			if s.kind == stmtValue && i != entryPos && !m.reached[i] {
+				p.Orphans = append(p.Orphans, s.id)
 			}
 		}
 	}
@@ -279,36 +389,51 @@ func build(t stmtTable, incomplete bool, lib *Library, partial *partialRef) *Pro
 }
 
 // declarations materializes the state, Query and Mutation statements into
-// p, returning the declared state defaults. As in lang-core, problems in a
-// state default name the entry statement.
-func (m *materializer) declarations(p *Program, t *stmtTable) *Map {
+// p, returning the declared state defaults, which share b. As in lang-core,
+// problems in a state default name the entry statement.
+func (m *materializer) declarations(p *Program, b *budget) *Map {
 	state := NewMap(0)
-	for _, id := range t.order {
-		s := t.byID[id]
+	for i, s := range p.stmts.all() {
 		switch s.kind {
 		case stmtState:
-			state.Set(id, stateDefault(m.value(s.expr), state, m.lib))
+			key := memoKey{name: s.id, mode: asDeclaration, scope: m.rep.current}
+			v, _, ok := m.recall(key)
+			if !ok {
+				f := m.begin(i)
+				v = m.value(s.expr)
+				m.finish(key, f, v, nil)
+			}
+			state.Set(s.id, stateDefault(v, state, m.lib, b))
 		case stmtQuery:
-			args := m.callArgsOf(s)
-			q := queryInfo{id: id, tool: at(args, 0), args: at(args, 1), defaults: at(args, 2), refresh: at(args, 3)}
+			args := m.callArgsOf(s, i)
+			q := queryInfo{id: s.id, tool: at(args, 0), args: at(args, 1), defaults: at(args, 2), refresh: at(args, 3)}
 			q.deps = stateRefs(q.args)
 			q.waitsFor = queryReads(q.tool, q.args)
 			p.queries = append(p.queries, q)
 		case stmtMutation:
-			args := m.callArgsOf(s)
-			p.mutations = append(p.mutations, mutationInfo{id: id, tool: at(args, 0), args: at(args, 1)})
+			args := m.callArgsOf(s, i)
+			p.mutations = append(p.mutations, mutationInfo{id: s.id, tool: at(args, 0), args: at(args, 1)})
 		case stmtValue:
 		}
+	}
+	if b.exhausted() {
+		m.cutOff(tooLarge{})
 	}
 	return state
 }
 
-// callArgsOf materializes a Query or Mutation statement's args as
-// expressions, problems naming the statement.
-func (m *materializer) callArgsOf(s statement) []node {
-	var out []node
-	m.within(s.id, func() { out = m.exprs(s.expr.(callNode).args, nil) })
-	return out
+// callArgsOf materializes the args of the Query or Mutation statement s, at
+// position pos, as expressions, problems naming the statement.
+func (m *materializer) callArgsOf(s statement, pos int) []node {
+	key := memoKey{name: s.id, mode: asDeclaration}
+	if _, args, ok := m.recall(key); ok {
+		return args.(listNode).items
+	}
+	f := m.begin(pos)
+	var args []node
+	m.within(s.id, func() { args = m.exprs(s.expr.(callNode).args, nil) })
+	m.finish(key, f, nil, listNode{args})
+	return args
 }
 
 func at(ns []node, i int) node {
@@ -318,22 +443,34 @@ func at(ns []node, i int) node {
 	return nil
 }
 
-// autoDeclare declares with null every $name used and not declared
-// (spec §5.1), except a partialRef in the statements it ends.
-func autoDeclare(state *Map, t *stmtTable, partial *partialRef) {
-	for _, id := range t.order {
-		walk(t.byID[id].expr, func(n node) {
-			s, ok := n.(stateNode)
-			if !ok {
-				return
-			}
-			if partial != nil && partial.name == s.name && partial.statements[id] {
-				return
-			}
-			if _, ok := state.Get(s.name); !ok {
-				state.Set(s.name, nil)
+// autoDeclare declares with null every $name stmts use and do not declare
+// (spec §5.1), in the order met, except a partialRef in the statements it
+// ends. t holds the completed statements of stmts, whose names it keeps
+// from one build of a stream to the next.
+func autoDeclare(state *Map, t *stmtTable, stmts *statements, partial *partialRef) {
+	declare := func(name string) {
+		if _, ok := state.Get(name); !ok {
+			state.Set(name, nil)
+		}
+	}
+	declareIn := func(s statement) {
+		walk(s.expr, func(n node) {
+			if x, ok := n.(stateNode); ok && (partial == nil || partial.name != x.name || !partial.statements[s.id]) {
+				declare(x.name)
 			}
 		})
+	}
+	if stmts.replaces() {
+		for _, s := range stmts.all() {
+			declareIn(s)
+		}
+		return
+	}
+	for _, name := range t.stateNames() {
+		declare(name)
+	}
+	for _, s := range stmts.pending {
+		declareIn(s)
 	}
 }
 
@@ -415,7 +552,7 @@ func containsComponent(n node) bool {
 // resolvesToComponent follows references from the entry's expression and
 // reports whether they end at a component call: one that did not render
 // was dropped by validation, which is not a no-root problem.
-func resolvesToComponent(n node, syms map[string]node) bool {
+func (m *materializer) resolvesToComponent(n node) bool {
 	seen := make(map[string]bool)
 	for {
 		r, ok := n.(refNode)
@@ -423,7 +560,8 @@ func resolvesToComponent(n node, syms map[string]node) bool {
 			break
 		}
 		seen[r.name] = true
-		n = syms[r.name]
+		s, _, _ := m.lookup(r.name)
+		n = s.expr
 	}
 	_, ok := componentCall(n)
 	return ok
@@ -432,25 +570,24 @@ func resolvesToComponent(n node, syms map[string]node) bool {
 // stateDefault works out a state default once (spec §5.1), with the
 // built-ins and the defaults declared above it; query results read null.
 // A default calling anything but a built-in function is null, since
-// library functions only exist in the client.
-func stateDefault(v Value, declared *Map, lib *Library) Value {
+// library functions only exist in the client. Evaluating takes from b.
+func stateDefault(v Value, declared *Map, lib *Library, b *budget) Value {
 	switch v := v.(type) {
 	case exprValue:
 		if !onlyBuiltinFunctions(v.node, lib) {
 			return nil
 		}
-		e := evaluator{lib: lib, host: defaultsHost{declared}}
-		return e.eval(v.node, false)
+		return newEvaluator(lib, defaultsHost{declared}, b).eval(v.node, false)
 	case List:
 		out := make(List, len(v))
 		for i, item := range v {
-			out[i] = stateDefault(item, declared, lib)
+			out[i] = stateDefault(item, declared, lib, b)
 		}
 		return out
 	case *Map:
 		out := NewMap(v.Len())
 		for k, item := range v.All() {
-			out.Set(k, stateDefault(item, declared, lib))
+			out.Set(k, stateDefault(item, declared, lib, b))
 		}
 		return out
 	}

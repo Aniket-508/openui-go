@@ -103,6 +103,29 @@ type report struct {
 	// partial reports text that may still grow: enum checks and required
 	// keys wait for the stream to end (spec §8.2).
 	partial bool
+	// path is the JSON pointer of the value checkValue is at. It grows and
+	// shrinks in place and becomes a string only for a reported problem, so
+	// checking a list of n valid items formats no paths at all.
+	path []byte
+}
+
+// pushHere reports is on component at the value being checked.
+func (r *report) pushHere(component string, is issue) {
+	r.push(component, string(r.path), is)
+}
+
+// descend appends "/" + key to the path and returns the length to restore.
+func (r *report) descend(key string) int {
+	n := len(r.path)
+	r.path = append(append(r.path, '/'), key...)
+	return n
+}
+
+// descendIndex appends "/" + i to the path and returns the length to restore.
+func (r *report) descendIndex(i int) int {
+	n := len(r.path)
+	r.path = strconv.AppendInt(append(r.path, '/'), int64(i), 10)
+	return n
 }
 
 // push reports is on component at path, a JSON pointer such as "/title" or
@@ -321,6 +344,12 @@ func jsType(v Value) string {
 // call or $name behind it. A binding or a plan is an object here, as lang-core
 // sees the ReactiveAssign or {steps} it evaluates to.
 func (r *report) checkValue(v, schema Value, component, path string) (Value, checkResult) {
+	r.path = append(r.path[:0], path...)
+	return r.check(v, schema, component)
+}
+
+// check is checkValue at r.path.
+func (r *report) check(v, schema Value, component string) (Value, checkResult) {
 	s, ok := schema.(*Map)
 	if !ok {
 		return v, checkSame
@@ -329,31 +358,31 @@ func (r *report) checkValue(v, schema Value, component, path string) (Value, che
 	case nil, exprValue:
 		return v, checkSame
 	case *Element:
-		return v, r.checkPosition(v, s, component, path)
+		return v, r.checkPosition(v, s, component)
 	default:
-		return r.checkData(v, s, component, path)
+		return r.checkData(v, s, component)
 	}
 }
 
 // checkData checks a value that is plain data, dispatching on the schema's
 // shape.
-func (r *report) checkData(v Value, s *Map, component, path string) (Value, checkResult) {
+func (r *report) checkData(v Value, s *Map, component string) (Value, checkResult) {
 	if composite(s) {
-		return v, r.checkSlot(v, s, component, path)
+		return v, r.checkSlot(v, s, component)
 	}
 	switch t, _ := s.Get("type"); t {
 	case String("object"):
-		return r.checkObject(v, s, component, path)
+		return r.checkObject(v, s, component)
 	case String("array"):
-		return r.checkList(v, s, component, path)
+		return r.checkList(v, s, component)
 	}
-	return v, r.checkLeaf(v, s, component, path)
+	return v, r.checkLeaf(v, s, component)
 }
 
 // checkPosition checks a component in a slot. Slots that admit components
 // ($ref, anyOf, oneOf, allOf) and unconstrained ones accept it; a slot
 // declaring a plain-data shape never does.
-func (r *report) checkPosition(el *Element, s *Map, component, path string) checkResult {
+func (r *report) checkPosition(el *Element, s *Map, component string) checkResult {
 	if composite(s) {
 		return checkSame
 	}
@@ -368,14 +397,14 @@ func (r *report) checkPosition(el *Element, s *Map, component, path string) chec
 	if !isText {
 		expected = "a literal value"
 	}
-	r.push(component, path, typeMismatch{string(expected), `component "` + el.Name + `"`})
+	r.pushHere(component, typeMismatch{string(expected), `component "` + el.Name + `"`})
 	return checkInvalid
 }
 
 // checkSlot checks data in a composite slot. Data in a slot that takes only
 // components is a type-mismatch (spec §8.4); any other composite slot is
 // not checked.
-func (r *report) checkSlot(v Value, s *Map, component, path string) checkResult {
+func (r *report) checkSlot(v Value, s *Map, component string) checkResult {
 	refs := slotRefs(s)
 	if len(refs) == 0 {
 		return checkSame
@@ -391,7 +420,7 @@ func (r *report) checkSlot(v Value, s *Map, component, path string) checkResult 
 	} else if isObject(v) {
 		actual = "plain object"
 	}
-	r.push(component, path, typeMismatch{strings.Join(refs, " | "), actual})
+	r.pushHere(component, typeMismatch{strings.Join(refs, " | "), actual})
 	return checkInvalid
 }
 
@@ -424,10 +453,10 @@ func slotRefs(s *Map) []string {
 // checkObject checks an object slot: its type, its required keys (absent or
 // null ones fill silently from their schema default), then each declared
 // property, resolving invalid ones by the edge rule.
-func (r *report) checkObject(v Value, s *Map, component, path string) (Value, checkResult) {
+func (r *report) checkObject(v Value, s *Map, component string) (Value, checkResult) {
 	obj, ok := v.(*Map)
 	if !ok {
-		r.push(component, path, typeMismatch{"object", jsType(v)})
+		r.pushHere(component, typeMismatch{"object", jsType(v)})
 		return v, checkInvalid
 	}
 	props := mapField(s, "properties")
@@ -453,12 +482,13 @@ func (r *report) checkObject(v Value, s *Map, component, path string) (Value, ch
 				out.Set(string(key), def)
 				continue
 			}
-			at := path + "/" + string(key)
+			n := r.descend(string(key))
 			if has {
-				r.push(component, at, nullRequired{})
+				r.pushHere(component, nullRequired{})
 			} else {
-				r.push(component, at, missingRequired{})
+				r.pushHere(component, missingRequired{})
 			}
+			r.path = r.path[:n]
 			invalid = true
 		}
 	}
@@ -467,7 +497,9 @@ func (r *report) checkObject(v Value, s *Map, component, path string) (Value, ch
 		if !has {
 			continue
 		}
-		next, res := r.checkValue(item, sub, component, path+"/"+key)
+		n := r.descend(key)
+		next, res := r.check(item, sub, component)
+		r.path = r.path[:n]
 		switch res {
 		case checkSame:
 			continue
@@ -511,10 +543,10 @@ func mapValue(m *Map, key string) Value {
 
 // checkList checks a list slot. Invalid items are left out; error paths keep
 // the original indices.
-func (r *report) checkList(v Value, s *Map, component, path string) (Value, checkResult) {
+func (r *report) checkList(v Value, s *Map, component string) (Value, checkResult) {
 	items, ok := v.(List)
 	if !ok {
-		r.push(component, path, typeMismatch{"array", jsType(v)})
+		r.pushHere(component, typeMismatch{"array", jsType(v)})
 		return v, checkInvalid
 	}
 	schema := mapField(s, "items")
@@ -523,7 +555,9 @@ func (r *report) checkList(v Value, s *Map, component, path string) (Value, chec
 	}
 	var out List
 	for i, item := range items {
-		next, res := r.checkValue(item, schema, component, path+"/"+strconv.Itoa(i))
+		n := r.descendIndex(i)
+		next, res := r.check(item, schema, component)
+		r.path = r.path[:n]
 		if res != checkSame && out == nil {
 			out = make(List, i, len(items))
 			copy(out, items[:i])
@@ -542,14 +576,14 @@ func (r *report) checkList(v Value, s *Map, component, path string) (Value, chec
 // stream to end, since a partial literal may still grow into a member; a
 // scalar type check runs while streaming, since a wrong type stays wrong
 // (spec §8.2).
-func (r *report) checkLeaf(v Value, s *Map, component, path string) checkResult {
+func (r *report) checkLeaf(v Value, s *Map, component string) checkResult {
 	values, isEnum := enumValues(s)
 	if !isEnum {
 		expected := scalarType(s)
 		if expected == "" || expected == typeOf(v) {
 			return checkSame
 		}
-		r.push(component, path, typeMismatch{expected, jsType(v)})
+		r.pushHere(component, typeMismatch{expected, jsType(v)})
 		return checkInvalid
 	}
 	if r.partial || isObject(v) {
@@ -569,7 +603,7 @@ func (r *report) checkLeaf(v Value, s *Map, component, path string) checkResult 
 		b = appendJSON(b, e)
 	}
 	b = append(b, ']')
-	r.push(component, path, typeMismatch{string(b), string(appendJSON(nil, v))})
+	r.pushHere(component, typeMismatch{string(b), string(appendJSON(nil, v))})
 	return checkInvalid
 }
 

@@ -195,22 +195,27 @@ func stripComments(input string) string {
 	if !strings.ContainsAny(input, "/#") {
 		return input
 	}
-	var b strings.Builder
-	b.Grow(len(input))
+	b := make([]byte, 0, len(input))
 	var quote byte
-	sep := ""
-	for line := range strings.SplitSeq(input, "\n") {
-		b.WriteString(sep)
-		sep = "\n"
-		var cut int
-		cut, quote = commentStart(line, quote)
-		if cut < 0 {
-			b.WriteString(line)
-		} else {
-			b.WriteString(jsTrimEnd(line[:cut]))
+	for line, rest, more := strings.Cut(input, "\n"); ; line, rest, more = strings.Cut(rest, "\n") {
+		b, quote = appendStripped(b, line, quote)
+		if !more {
+			break
 		}
+		b = append(b, '\n')
 	}
-	return b.String()
+	return string(b)
+}
+
+// appendStripped appends line to b without its comment, returning the
+// quote of a string still open at its end. quote is the string open at the
+// line's start, 0 for none. A stream strips each line once it is complete.
+func appendStripped(b []byte, line string, quote byte) ([]byte, byte) {
+	cut, quote := commentStart(line, quote)
+	if cut < 0 {
+		return append(b, line...), quote
+	}
+	return append(b, jsTrimEnd(line[:cut])...), quote
 }
 
 // commentStart returns the offset of the comment in line, or -1, and the
@@ -239,41 +244,64 @@ func commentStart(line string, quote byte) (int, byte) {
 // input, so that a streaming text parses (spec §4). It reports whether
 // anything was open.
 func autoClose(input string) (string, bool) {
-	var stack []byte
-	var quote byte
-	esc := false
-	for i := range len(input) {
-		c := input[i]
+	var o openings
+	o.scan(input)
+	return o.close(input)
+}
+
+// openings is what text left open, read left to right: a string, with an
+// escape pending at its end, and the brackets not closed. A closing bracket
+// that matches none is skipped. A stream keeps the openings of its completed
+// statements, so that its pending one closes as the whole text would.
+type openings struct {
+	stack []byte
+	quote byte
+	esc   bool
+}
+
+func (o *openings) scan(text string) {
+	for i := range len(text) {
+		c := text[i]
 		switch {
-		case esc:
-			esc = false
-		case quote != 0 && c == '\\':
-			esc = true
-		case quote != 0:
-			if c == quote {
-				quote = 0
+		case o.esc:
+			o.esc = false
+		case o.quote != 0 && c == '\\':
+			o.esc = true
+		case o.quote != 0:
+			if c == o.quote {
+				o.quote = 0
 			}
 		case c == '"' || c == '\'':
-			quote = c
+			o.quote = c
 		case c == '(' || c == '[' || c == '{':
-			stack = append(stack, c)
-		case len(stack) > 0 && c == closer(stack[len(stack)-1]):
-			stack = stack[:len(stack)-1]
+			o.stack = append(o.stack, c)
+		case len(o.stack) > 0 && c == closer(o.stack[len(o.stack)-1]):
+			o.stack = o.stack[:len(o.stack)-1]
 		}
 	}
-	if quote == 0 && len(stack) == 0 {
-		return input, false
+}
+
+// clone returns a copy that scans on without changing o.
+func (o *openings) clone() openings {
+	return openings{stack: slices.Clone(o.stack), quote: o.quote, esc: o.esc}
+}
+
+// close returns text with what is open closed, reporting whether anything
+// was.
+func (o *openings) close(text string) (string, bool) {
+	if o.quote == 0 && len(o.stack) == 0 {
+		return text, false
 	}
 	var b strings.Builder
-	b.Grow(len(input) + len(stack) + 2)
-	b.WriteString(input)
-	if quote != 0 {
-		if esc {
+	b.Grow(len(text) + len(o.stack) + 2)
+	b.WriteString(text)
+	if o.quote != 0 {
+		if o.esc {
 			b.WriteByte('\\')
 		}
-		b.WriteByte(quote)
+		b.WriteByte(o.quote)
 	}
-	for _, open := range slices.Backward(stack) {
+	for _, open := range slices.Backward(o.stack) {
 		b.WriteByte(closer(open))
 	}
 	return b.String(), true

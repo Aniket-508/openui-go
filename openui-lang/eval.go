@@ -1,6 +1,9 @@
 package openuilang
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // Evaluation (spec §3, §6.3): expressions to values, action calls to plans,
 // and a materialized tree to one of plain props ready to draw. This follows
@@ -16,10 +19,110 @@ type host interface {
 	function(name string, args *Map) (Value, error)
 }
 
-// maxSteps bounds the steps one evaluator may take: an @Each over an @Each
-// multiplies fast. Past it, what is left evaluates to null and a too-large
-// problem is reported once. lang-core has no limit.
+// maxSteps bounds the evaluation work of one call into the package, such as
+// one Parse or one Runtime.Tree: an @Each over an @Each multiplies fast, and
+// a built-in or a join does work in proportion to its list or its text.
+// Past it, what is left evaluates to null and the call reports a too-large
+// problem once. lang-core has no limit.
 const maxSteps = 1_000_000
+
+// budget is the evaluation work one call into the package may still do. The
+// call makes one and hands it to every evaluator it runs, so that work split
+// over many evaluations, such as one per state default, is bounded as a
+// whole; the call reports the too-large problem when it ran out.
+type budget struct {
+	steps int
+	out   bool
+}
+
+func newBudget() *budget { return &budget{} }
+
+// spend takes n steps, reporting false, and running out for good, when
+// fewer are left.
+func (b *budget) spend(n int) bool {
+	if b.out || n > maxSteps-b.steps {
+		b.exhaust()
+		return false
+	}
+	b.steps += n
+	return true
+}
+
+// exhaust runs the budget out: a limit other than the steps was passed, and
+// evaluation stops as it does past maxSteps.
+func (b *budget) exhaust() {
+	b.steps, b.out = maxSteps, true
+}
+
+// left returns the steps left.
+func (b *budget) left() int { return maxSteps - b.steps }
+
+// spendValue charges the work of walking v (see weigh).
+func (b *budget) spendValue(v Value) bool {
+	if b.out {
+		return false
+	}
+	return b.spend(weigh(v, b.left()))
+}
+
+// textBytesPerStep is how many bytes of text cost one step: copying them
+// takes about as long as evaluating a node.
+const textBytesPerStep = 64
+
+// weigh returns the work of walking v, stopping once past limit: a step per
+// value in it, a list, object or component counted as often as it is held,
+// and a string's bytes at textBytesPerStep. Evaluation charges it for every
+// value it hands out without building it step by step, such as a $name's
+// value: a list holding the same big list many times over is then as
+// costly to build as to walk, so no later walk (a join, a comparison, a
+// query's args) does work far beyond the steps its program paid.
+func weigh(v Value, limit int) int {
+	w := 1
+	switch v := v.(type) {
+	case String:
+		w += len(v) / textBytesPerStep
+	case List:
+		for _, item := range v {
+			if w > limit {
+				break
+			}
+			w += weigh(item, limit-w)
+		}
+	case *Map:
+		for _, item := range v.All() {
+			if w > limit {
+				break
+			}
+			w += weigh(item, limit-w)
+		}
+	case *Element:
+		w += weigh(v.Props, limit-w)
+	}
+	return w
+}
+
+// exhausted reports that the budget ran out: something evaluated to null
+// that would not have without the limit.
+func (b *budget) exhausted() bool { return b.out }
+
+// problems returns problems with the too-large problem added when the
+// budget ran out.
+func (b *budget) problems(problems []Problem) []Problem {
+	if b.out {
+		return append(problems, tooLargeProblem())
+	}
+	return problems
+}
+
+// tooLargeProblem is the runtime problem of a call whose budget ran out.
+func tooLargeProblem() Problem {
+	return Problem{
+		Source:  SourceRuntime,
+		Code:    "too-large",
+		Message: "The page took too long to work out; the rest is left out",
+		Hint:    "Use smaller lists, shorter texts and fewer nested @Each",
+	}
+}
 
 // evalSite is the element prop being worked out, which runtime problems
 // name.
@@ -30,14 +133,20 @@ type evalSite struct {
 // evaluator evaluates against a library and a host. It is used for one
 // evaluation and then dropped.
 type evaluator struct {
-	lib   *Library
-	host  host
-	steps int
+	lib    *Library
+	host   host
+	budget *budget
 	// site is set while an element's props are worked out. As in lang-core,
 	// a runtime problem is reported only there; elsewhere (state defaults,
 	// action values, a runtime-picked entry) it is silent.
 	site     *evalSite
 	problems []Problem
+}
+
+// newEvaluator returns an evaluator taking its steps from b, which may be
+// shared with other evaluators of the same call.
+func newEvaluator(lib *Library, h host, b *budget) *evaluator {
+	return &evaluator{lib: lib, host: h, budget: b}
 }
 
 // report reports a runtime problem at the current site (spec §8.2).
@@ -55,18 +164,16 @@ func (e *evaluator) report(message string) {
 	})
 }
 
-// step counts a step, reporting false once past maxSteps.
-func (e *evaluator) step() bool {
-	e.steps++
-	if e.steps == maxSteps+1 {
-		e.problems = append(e.problems, Problem{
-			Source:  SourceRuntime,
-			Code:    "too-large",
-			Message: "The page took too long to work out; the rest is left out",
-			Hint:    "Use smaller lists, and fewer nested @Each",
-		})
+// step counts a step, reporting false once the budget ran out.
+func (e *evaluator) step() bool { return e.budget.spend(1) }
+
+// read charges the weight of v, a value evaluation hands out as it got it,
+// such as a $name's: it is null when the budget ran out.
+func (e *evaluator) read(v Value) Value {
+	if !e.budget.spendValue(v) {
+		return nil
 	}
-	return e.steps <= maxSteps
+	return v
 }
 
 // eval returns n's value. With schema set, components are worked out as
@@ -83,13 +190,13 @@ func (e *evaluator) eval(n node, schema bool) Value {
 	case boolNode:
 		return Bool(n.v)
 	case litNode:
-		return fresh(n.v)
+		return e.read(fresh(n.v))
 	case stateNode:
-		return e.host.state(n.name)
+		return e.read(e.host.state(n.name))
 	case refNode:
-		return e.host.result(n.name)
+		return e.read(e.host.result(n.name))
 	case resultNode:
-		return e.host.result(n.name)
+		return e.read(e.host.result(n.name))
 	case listNode:
 		out := make(List, len(n.items))
 		for i, item := range n.items {
@@ -116,9 +223,22 @@ func (e *evaluator) eval(n node, schema bool) Value {
 		}
 		return e.eval(n.els, false)
 	case memberNode:
-		return member(e.eval(n.x, false), n.field)
+		x := e.eval(n.x, false)
+		if l, ok := x.(List); ok && !e.budget.spend(len(l)) {
+			return nil
+		}
+		return member(x, n.field)
 	case indexNode:
-		return index(e.eval(n.x, false), e.eval(n.index, false))
+		x, i := e.eval(n.x, false), e.eval(n.index, false)
+		if _, ok := i.(List); ok {
+			// Its text is the key.
+			s, ok := e.textOf(i)
+			if !ok {
+				return nil
+			}
+			i = String(s)
+		}
+		return index(x, i)
 	case assignNode:
 		return Binding(n.name)
 	default:
@@ -168,7 +288,7 @@ func (e *evaluator) binary(n binNode) Value {
 		_, ls := l.(String)
 		_, rs := r.(String)
 		if ls || rs {
-			return String(text(l) + text(r))
+			return e.join(l, r)
 		}
 		return Number(toNumber(l) + toNumber(r))
 	case opSub:
@@ -200,12 +320,46 @@ func (e *evaluator) binary(n binNode) Value {
 	}
 }
 
-// text is String(v ?? ""), so a null operand of + joins as nothing.
+// text is String(v ?? ""), so a null operand of + joins as nothing. A
+// list's text past maxString bytes is cut off (toString).
 func text(v Value) string {
 	if v == nil {
 		return ""
 	}
 	return toString(v)
+}
+
+// textOf is String(v ?? ""), its length charged. It reports false, running
+// the budget out, for a text longer than maxString bytes.
+func (e *evaluator) textOf(v Value) (string, bool) {
+	s := text(v)
+	if len(s) > maxString {
+		e.budget.exhaust()
+		return "", false
+	}
+	return s, e.budget.spend(len(s) / textBytesPerStep)
+}
+
+// join is l + r on texts. Its length is charged, and a result longer than
+// maxString bytes runs the budget out: doubling a string a few times would
+// otherwise take gigabytes.
+func (e *evaluator) join(l, r Value) Value {
+	ls, ok := e.textOf(l)
+	if !ok {
+		return nil
+	}
+	rs, ok := e.textOf(r)
+	if !ok {
+		return nil
+	}
+	if len(ls)+len(rs) > maxString {
+		e.budget.exhaust()
+		return nil
+	}
+	if !e.budget.spend((len(ls) + len(rs)) / textBytesPerStep) {
+		return nil
+	}
+	return String(ls + rs)
 }
 
 // member is x.field (spec §3.3). On a list it plucks the field from every
@@ -268,8 +422,7 @@ func (e *evaluator) call(c callNode, schema bool) Value {
 		case def.lazy:
 			return e.each(c.args, schema)
 		}
-		v, _ := callBuiltin(c.name, e.args(c, def.params))
-		return v
+		return e.builtin(c.name, e.args(c, def.params))
 	}
 	if def := e.lib.function(c.name); def != nil {
 		return e.callFunction(c, def)
@@ -281,6 +434,37 @@ func (e *evaluator) call(c callNode, schema bool) Value {
 		return e.component(c, schema)
 	}
 	return nil
+}
+
+// builtin runs a built-in function, charging the work it does on its list
+// arg: its weight, which is a step per element, n log n more for @Sort, and
+// for @Filter the weight of the value compared with each element.
+func (e *evaluator) builtin(name string, args *Map) Value {
+	var list Value
+	for _, param := range [...]string{"array", "numbers", "number"} {
+		if v, ok := args.Get(param); ok {
+			list = v
+			break
+		}
+	}
+	cost := 0
+	if items, ok := list.(List); ok {
+		switch name {
+		case "Count", "First", "Last":
+		case "Sort":
+			cost = weigh(items, e.budget.left()) + len(items)*bits.Len(uint(len(items)))
+		case "Filter":
+			value, _ := args.Get("value")
+			cost = weigh(items, e.budget.left()) + len(items)*weigh(value, e.budget.left())
+		default:
+			cost = weigh(items, e.budget.left())
+		}
+	}
+	if !e.budget.spend(cost) {
+		return nil
+	}
+	v, _ := callBuiltin(name, args)
+	return v
 }
 
 // libraryArgs evaluates a library call's args by name. An explicit null for
@@ -354,7 +538,7 @@ func (e *evaluator) callFunction(c callNode, def *callDef) Value {
 		return nil
 	}
 	out, _ := e.check(result, def.returns, c.name, "/returns", false)
-	return out
+	return e.read(out)
 }
 
 // customAction is a library action as a one-step plan. Any invalid arg,
@@ -384,10 +568,18 @@ func (e *evaluator) action(c callNode, def *callDef) *Plan {
 		args := e.args(c, def.params)
 		message, _ := args.Get("message")
 		context, _ := args.Get("context")
-		s = toAssistantStep{message: text(message), context: context, hasContext: context != nil}
+		text, ok := e.textOf(message)
+		if !ok {
+			return &Plan{}
+		}
+		s = toAssistantStep{message: text, context: context, hasContext: context != nil}
 	case "OpenUrl":
 		url, _ := e.args(c, def.params).Get("url")
-		s = openURLStep{text(url)}
+		text, ok := e.textOf(url)
+		if !ok {
+			return &Plan{}
+		}
+		s = openURLStep{text}
 	case "Run":
 		r, ok := at(c.args, 0).(resultNode)
 		if !ok {
@@ -449,7 +641,7 @@ func (e *evaluator) component(c callNode, schema bool) *Element {
 		case bindable(comp, a.name):
 			props.Set(a.name, Binding(s.name))
 		default:
-			props.Set(a.name, e.host.state(s.name))
+			props.Set(a.name, e.read(e.host.state(s.name)))
 		}
 	}
 	if schema {
@@ -509,7 +701,7 @@ func (e *evaluator) each(args []node, schema bool) List {
 	}
 	items, ok := e.eval(args[0], false).(List)
 	name := loopVar(args[1])
-	if !ok || name == "" {
+	if !ok || name == "" || !e.budget.spend(len(items)) {
 		return List{}
 	}
 	out := make(List, len(items))
@@ -525,15 +717,22 @@ func (e *evaluator) each(args []node, schema bool) List {
 
 // substitute returns n with references to name replaced by v. x.f on a
 // replaced object literal reads the field at once, as lang-core's
-// substituteRef does.
+// substituteRef does. Each node costs a step and each reference replaced
+// v's weight; once the budget ran out, what is left is null.
 func (e *evaluator) substitute(n node, name string, v Value) node {
+	if !e.step() {
+		return nullNode{}
+	}
 	sub := func(x node) node { return e.substitute(x, name, v) }
 	switch n := n.(type) {
 	case refNode:
-		if n.name == name {
-			return nodeOf(v)
+		if n.name != name {
+			return n
 		}
-		return n
+		if !e.budget.spendValue(v) {
+			return nullNode{}
+		}
+		return nodeOf(v)
 	case memberNode:
 		x := sub(n.x)
 		if m, ok := x.(mapNode); ok {
@@ -695,7 +894,7 @@ func (e *evaluator) prop(v Value, bindable bool, rec func(*Element) *Element) Va
 		if bindable {
 			return v
 		}
-		return e.host.state(string(v))
+		return e.read(e.host.state(string(v)))
 	case exprValue:
 		if s, ok := v.node.(stateNode); ok && bindable {
 			return Binding(s.name)
@@ -707,7 +906,7 @@ func (e *evaluator) prop(v Value, bindable bool, rec func(*Element) *Element) Va
 			return mapElements(r, rec)
 		case Binding:
 			if !bindable {
-				return e.host.state(string(r))
+				return e.read(e.host.state(string(r)))
 			}
 			return r
 		default:

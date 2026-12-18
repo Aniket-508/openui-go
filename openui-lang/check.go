@@ -28,15 +28,19 @@ type Policy struct {
 // found (spec §8): the parser's, the runtime's with the state and query
 // results at their defaults, and "not-allowed" or "unknown-tool" for what
 // policy forbids. A nil lib knows only the built-ins. Library functions are
-// not run: they read as null.
+// not run: they read as null. Parsing and evaluating share one budget of
+// maxSteps.
 func Check(text string, lib *Library, policy Policy) (*Program, []Problem) {
 	if lib == nil {
 		lib = builtinLibrary()
 	}
-	p := Parse(text, lib)
+	b := newBudget()
+	p := parse(text, lib, b)
+	// Parsing reported running out already.
+	parsed := b.exhausted()
 	r := report{lib: lib}
-	for _, id := range p.stmts.order {
-		s := p.stmts.byID[id]
+	for _, s := range p.stmts.all() {
+		id := s.id
 		r.current = id
 		switch {
 		case s.kind == stmtMutation && policy.NoMutations:
@@ -48,10 +52,14 @@ func Check(text string, lib *Library, policy Policy) (*Program, []Problem) {
 			r.push("Run", "", notAllowed{policy.Hint})
 		}
 	}
-	h := &defaultsPage{p: p, lib: lib, idle: make(map[string]*Map), defaults: queryDefaults{}}
-	e := evaluator{lib: lib, host: h}
+	h := &defaultsPage{p: p, lib: lib, idle: make(map[string]*Map), defaults: newQueryDefaults(p.queries), budget: b}
+	e := newEvaluator(lib, h, b)
 	e.evaluateRoot(p)
-	return p, slices.Concat(p.Errors, r.errors, e.problems)
+	problems := slices.Concat(p.Errors, r.errors, e.problems)
+	if parsed {
+		return p, problems
+	}
+	return p, b.problems(problems)
 }
 
 // checkTool checks the tool of the query statement id against tools.
@@ -91,6 +99,7 @@ type defaultsPage struct {
 	// idle holds each mutation's result, made on its first read.
 	idle     map[string]*Map
 	defaults queryDefaults
+	budget   *budget
 }
 
 func (h *defaultsPage) state(name string) Value {
@@ -105,9 +114,8 @@ func (h *defaultsPage) result(name string) Value {
 		}
 		return h.idle[name]
 	}
-	return h.defaults.get(h.p.queries, name, func(n node) Value {
-		e := evaluator{lib: h.lib, host: h}
-		return e.eval(n, false)
+	return h.defaults.get(name, func(n node) Value {
+		return newEvaluator(h.lib, h, h.budget).eval(n, false)
 	})
 }
 

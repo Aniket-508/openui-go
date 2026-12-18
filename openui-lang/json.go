@@ -77,8 +77,9 @@ func decodeValue(dec *json.Decoder, depth int) (Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			m.Set(key.(string), v)
+			m.add(key.(string), v)
 		}
+		m.order()
 		_, err := dec.Token()
 		return m, err
 	}
@@ -161,6 +162,21 @@ func MarshalJSON(v Value) []byte {
 
 // MarshalJSON implements json.Marshaler, keeping key order.
 func (m *Map) MarshalJSON() ([]byte, error) { return appendJSON(nil, m), nil }
+
+// UnmarshalJSON implements json.Unmarshaler for a JSON object, keeping key
+// order as [ParseJSON] does.
+func (m *Map) UnmarshalJSON(data []byte) error {
+	v, err := ParseJSON(data)
+	if err != nil {
+		return err
+	}
+	obj, ok := v.(*Map)
+	if !ok {
+		return errors.New("openuilang: JSON value is not an object")
+	}
+	*m = *obj
+	return nil
+}
 
 // MarshalJSON implements json.Marshaler.
 func (e *Element) MarshalJSON() ([]byte, error) { return appendJSON(nil, e), nil }
