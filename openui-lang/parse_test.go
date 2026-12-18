@@ -57,6 +57,21 @@ func TestParseStatementNames(t *testing.T) {
 	}
 }
 
+// A redefinition decides a statement's kind: the later one wins (spec §2.3).
+func TestParseQueriesAndMutations(t *testing.T) {
+	p := Parse(`root = Stack([Button("Save", @Run(save))])
+save = Query("old", {})
+rows = Query("list", {})
+save = Mutation("save", {})
+del = Mutation("delete", {})`, nil)
+	if got := p.Queries(); !slices.Equal(got, []string{"rows"}) {
+		t.Errorf("queries = %v", got)
+	}
+	if got := p.Mutations(); !slices.Equal(got, []string{"save", "del"}) {
+		t.Errorf("mutations = %v", got)
+	}
+}
+
 // Text without a statement renders nothing and reports nothing; it is
 // incomplete when empty or left open.
 func TestParseNoStatements(t *testing.T) {

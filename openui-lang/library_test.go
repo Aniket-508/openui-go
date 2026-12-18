@@ -222,3 +222,15 @@ func TestBuiltinLibrary(t *testing.T) {
 		t.Errorf("Filter params = %+v", got)
 	}
 }
+
+// Built-ins are case-sensitive: a lowercase name is free for a statement.
+func TestIsReserved(t *testing.T) {
+	for name, want := range map[string]bool{
+		"Count": true, "Each": true, "ToAssistant": true, "Action": true, "Query": true, "Mutation": true,
+		"Stack": false, "count": false, "ActionExpression": false,
+	} {
+		if got := IsReserved(name); got != want {
+			t.Errorf("IsReserved(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

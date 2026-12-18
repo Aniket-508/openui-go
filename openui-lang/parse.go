@@ -137,6 +137,28 @@ type Program struct {
 // declared.
 func (p *Program) StatementNames() []string { return slices.Clone(p.stmts.order) }
 
+// Queries returns the names of the program's Query statements (spec §6.1),
+// in declaration order.
+func (p *Program) Queries() []string {
+	out := make([]string, len(p.queries))
+	for i := range p.queries {
+		out[i] = p.queries[i].id
+	}
+	return out
+}
+
+// Mutations returns the names of the program's Mutation statements (spec
+// §6.2), in declaration order. A host uses it to tell an @Run that changes
+// data, which a form should validate first, from one that only reloads a
+// Query.
+func (p *Program) Mutations() []string {
+	out := make([]string, len(p.mutations))
+	for i, m := range p.mutations {
+		out[i] = m.id
+	}
+	return out
+}
+
 func emptyProgram(incomplete bool) *Program {
 	return &Program{Incomplete: incomplete, State: NewMap(0)}
 }

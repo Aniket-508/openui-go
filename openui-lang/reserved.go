@@ -52,6 +52,12 @@ func isBuiltin(name string) bool {
 // isReserved reports the statement forms Query and Mutation.
 func isReserved(name string) bool { return name == "Query" || name == "Mutation" }
 
+// IsReserved reports whether name has a meaning of its own in OpenUI Lang:
+// a built-in function or action (spec §3.4, §6.3), Action, Query or
+// Mutation. A component of that name could never be called, so a library
+// should refuse it.
+func IsReserved(name string) bool { return isBuiltin(name) || isReserved(name) }
+
 // isLazyBuiltin reports a built-in that reads its args unevaluated.
 func isLazyBuiltin(name string) bool {
 	switch name {
