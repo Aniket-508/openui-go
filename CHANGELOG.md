@@ -6,9 +6,9 @@ Releases are prepared by [Knope](https://knope.tech) from the change files in
 
 ## 0.1.0 (2026-12-18)
 
-### Breaking Changes
+### Features
 
-#### First release of `openuilang`
+#### First release of `openui-lang`
 
 A pure-Go implementation of OpenUI Lang 1.1: parse a whole program or a stream
 of chunks, evaluate it, run its state, forms, queries, mutations and actions
