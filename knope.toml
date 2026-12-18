@@ -6,6 +6,12 @@ ignore_conventional_commits = true
 versioned_files = ["go.mod"]
 changelog = "CHANGELOG.md"
 
+# Before 1.0 a `major` change file bumps 0.x to 0.(x+1).0, which is a new
+# minor version, not a breaking 1.0-style release. Remove this at 1.0.
+[[package.extra_changelog_sections]]
+name = "Minor changes"
+types = ["major"]
+
 [[workflows]]
 name = "document-change"
 
@@ -24,7 +30,7 @@ type = "PrepareRelease"
 
 [[workflows.steps]]
 type = "Command"
-command = "git commit -m \"chore: prepare release $version\""
+command = "git commit -m \"chore: prepare release v$version\""
 
 [[workflows.steps]]
 type = "Command"

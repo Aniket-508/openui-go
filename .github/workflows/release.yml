@@ -25,7 +25,17 @@ jobs:
         run: knope release --verbose
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the released version
+        id: version
+        run: echo "tag=$(sed -n 's|^module .* // \(v[0-9.]*\)$|\1|p' go.mod)" >> "$GITHUB_OUTPUT"
+      # Knope titles a release with its changelog heading, "0.2.0 (date)";
+      # the release is named after its tag instead.
+      - name: Name the release after its tag
+        run: gh release edit "$TAG" --title "$TAG"
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Ask the Go proxy to index the new version
-        run: |
-          version=$(sed -n 's|^module .* // \(v[0-9.]*\)$|\1|p' go.mod)
-          curl -fsS "https://proxy.golang.org/github.com/!aniket-508/openui-go/@v/${version}.info"
+        run: curl -fsS "https://proxy.golang.org/github.com/!aniket-508/openui-go/@v/${TAG}.info"
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
