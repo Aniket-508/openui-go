@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Module is tidy
+        run: |
+          go mod tidy -diff
+          (cd difftest && go mod tidy -diff)
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16
+      - name: Vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  test:
+    name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # The minimum in go.mod, and the latest release.
+        go: ["1.26.x", stable]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Test
+        run: go test -race -count=1 ./...
+      - name: Examples and docs build
+        run: go vet ./...
+
+  conformance:
+    name: Differential tests against lang-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Compare with the official runtime
+        working-directory: difftest
+        run: go test -count=1 ./...
+      - name: Fuzz (short)
+        run: |
+          for target in $(go test -list '^Fuzz' ./openui-lang | grep '^Fuzz'); do
+            go test -run '^$' -fuzz "^${target}\$" -fuzztime 20s ./openui-lang
+          done
+
+  consumer:
+    name: Independent consumer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: openui-go
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: openui-go/go.mod
+      - name: Build an app that imports the module
+        run: |
+          mkdir app && cd app
+          go mod init example.com/app
+          go mod edit -replace github.com/Aniket-508/openui-go=../openui-go
+          cp ../openui-go/openui-lang/example_test.go main_test.go
+          sed -i 's/^package openuilang_test$/package main_test/' main_test.go
+          go mod tidy
+          go test ./...

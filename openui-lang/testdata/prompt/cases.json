@@ -1,0 +1,125 @@
+[
+  { "name": "default" },
+  { "name": "bindings", "options": { "bindings": true } },
+  {
+    "name": "builtin-functions",
+    "options": {
+      "builtinFunctions": true,
+      "examples": ["root = Stack([title])\ntitle = Text(\"Hello\", \"heading\")"]
+    }
+  },
+  {
+    "name": "tools",
+    "options": {
+      "tools": [
+        "list_orders",
+        {
+          "name": "get_metrics",
+          "description": "Daily metrics for a region",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "days": { "type": "integer" },
+              "region": { "type": "string", "enum": ["eu", "us", 3, null] },
+              "tags": { "type": "array", "items": { "type": "string" } },
+              "raw": { "type": "array" },
+              "filter": {
+                "type": "object",
+                "properties": { "status": { "type": "string" }, "min": { "type": "number" } },
+                "required": ["status"]
+              }
+            },
+            "required": ["days"]
+          },
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "total": { "type": "number" },
+              "rows": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": { "day": { "type": "string" }, "count": { "type": "integer" } }
+                }
+              },
+              "ok": { "type": "boolean" },
+              "meta": { "type": "object" },
+              "10": { "type": "string" },
+              "2": { "type": "boolean" },
+              "loose": {}
+            }
+          },
+          "annotations": { "readOnlyHint": true }
+        },
+        {
+          "name": "create_ticket",
+          "inputSchema": { "type": "object", "properties": { "title": { "type": "string" } } }
+        },
+        {
+          "name": "maybe_text",
+          "description": "",
+          "inputSchema": {},
+          "outputSchema": { "type": ["string", "null"] }
+        },
+        "delete_ticket"
+      ],
+      "examples": ["root = Stack([t])\nt = Text(\"Static\")"],
+      "toolExamples": ["data = Query(\"list_orders\", {}, {rows: []})"],
+      "additionalRules": ["Keep it short.", "Use Card for groups."],
+      "editMode": true
+    }
+  },
+  {
+    "name": "toolcalls-without-bindings",
+    "options": { "toolCalls": true, "bindings": false, "inlineMode": true, "preamble": "You are a terse assistant." }
+  },
+  {
+    "name": "tools-builtins-off",
+    "options": { "tools": ["search"], "bindings": false, "builtinFunctions": false }
+  },
+  {
+    "name": "groups",
+    "libraryPatch": {
+      "componentGroups": [
+        { "name": "Layout", "components": ["Stack", "Card", "Missing", "Stack"], "notes": ["- Stack is the root.", "- Card has a title."] },
+        { "name": "Content", "components": ["Text", "Tag", "Card"] },
+        { "name": "Empty", "components": [], "notes": [] }
+      ]
+    },
+    "options": { "toolCalls": true }
+  },
+  {
+    "name": "plain-actions-only",
+    "libraryPatch": {
+      "root": null,
+      "components": {
+        "Stack": { "signature": "Stack(children: any[])", "description": "A column" },
+        "Note": { "signature": "Note(text: string)" }
+      },
+      "functions": {},
+      "actions": { "Notify": { "signature": "Notify(text: string)", "description": "Shows a toast" }, "Beep": { "signature": "Beep()" } }
+    }
+  },
+  {
+    "name": "plain-functions-only",
+    "libraryPatch": {
+      "components": {
+        "Stack": { "signature": "Stack(children: any[])", "description": "A column" },
+        "Field": { "signature": "Field(value: $binding<string>)", "description": "An input" }
+      },
+      "actions": {}
+    }
+  },
+  {
+    "name": "restricted-slot-only",
+    "libraryPatch": {
+      "components": {
+        "Stack": { "signature": "Stack(children: any[])" },
+        "Link": { "signature": "Link(label: string, go: @OpenUrl)", "description": "A link" }
+      },
+      "functions": {},
+      "actions": {}
+    },
+    "options": { "bindings": true }
+  }
+]

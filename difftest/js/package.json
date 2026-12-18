@@ -1,0 +1,15 @@
+{
+  "name": "openui-go-difftest-oracle",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild oracle.js --bundle --platform=neutral --main-fields=module,main --format=iife --global-name=oracle --target=es2018 --minify --legal-comments=eof --outfile=../oracle/oracle.js"
+  },
+  "devDependencies": {
+    "@exodus/bytes": "1.16.0",
+    "@openuidev/lang-core": "1.3.1",
+    "esbuild": "0.28.2",
+    "whatwg-url": "17.3.2",
+    "zod": "4.4.3"
+  }
+}

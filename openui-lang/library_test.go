@@ -1,0 +1,224 @@
+package openuilang
+
+import (
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// fixtureLibrary loads the conformance fixtures' library.
+func fixtureLibrary(t *testing.T) *Library {
+	t.Helper()
+	data, err := os.ReadFile("testdata/fixtures/1.0/library.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib, err := ParseLibrary(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lib
+}
+
+// jsonValue reads JSON test data.
+func jsonValue(t *testing.T, text string) Value {
+	t.Helper()
+	v, err := ParseJSON([]byte(text))
+	if err != nil {
+		t.Fatalf("ParseJSON(%s): %v", text, err)
+	}
+	return v
+}
+
+func TestParseLibraryFixture(t *testing.T) {
+	lib := fixtureLibrary(t)
+	if lib.ID() != "fixtures" || lib.Version() != "1.0.0" || lib.Root() != "Stack" {
+		t.Errorf("id, version, root = %q, %q, %q", lib.ID(), lib.Version(), lib.Root())
+	}
+	want := []string{"Stack", "Card", "Text", "Tag", "Metric", "Button", "Form", "Input", "Select", "SelectItem", "Table", "Col"}
+	if got := lib.ComponentNames(); !slices.Equal(got, want) {
+		t.Errorf("ComponentNames() = %v, want %v", got, want)
+	}
+	for _, name := range []string{"ActionExpression", "OpenUrl", "CopyToClipboard"} {
+		if lib.component(name) != nil {
+			t.Errorf("%s is data, not a component", name)
+		}
+	}
+
+	bindable := map[string][]string{"Input": {"value"}, "Select": {"value"}, "Button": nil, "Form": nil}
+	for name, want := range bindable {
+		var got []string
+		for _, p := range lib.component(name).params {
+			if p.bindable {
+				got = append(got, p.name)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s bindable props = %v, want %v", name, got, want)
+		}
+	}
+
+	metric := lib.component("Metric")
+	if metric.description != "A labeled number" || metric.signature != "Metric(label: string, value: number)" {
+		t.Errorf("Metric = %q, %q", metric.description, metric.signature)
+	}
+	if got := signature("Metric", metric.params); got != "Metric(label*: string, value*: number)" {
+		t.Errorf("Metric signature = %q", got)
+	}
+
+	upper := lib.function("Upper")
+	if upper == nil || upper.kind != kindFunction || upper.builtin || len(upper.params) != 1 ||
+		upper.params[0].name != "text" || !upper.params[0].required || !Equal(upper.returns, jsonValue(t, `{"type":"string"}`)) {
+		t.Fatalf("Upper = %+v", upper)
+	}
+	copyAction := lib.action("CopyToClipboard")
+	if copyAction == nil || copyAction.kind != kindAction || copyAction.returns != nil {
+		t.Fatalf("CopyToClipboard = %+v", copyAction)
+	}
+	if lib.action("Upper") != nil || lib.function("CopyToClipboard") != nil {
+		t.Error("function and action lookups cross kinds")
+	}
+
+	count := lib.call("Count")
+	if count == nil || !count.builtin || count.kind != kindFunction || count.lazy || lib.function("Count") != nil {
+		t.Errorf("Count = %+v", count)
+	}
+	if each := lib.call("Each"); each == nil || !each.lazy {
+		t.Errorf("Each = %+v", each)
+	}
+	if action := lib.call("Action"); action == nil || action.kind != kindAction || !action.params[0].required {
+		t.Errorf("Action = %+v", action)
+	}
+}
+
+func TestLibraryInlinesDataRefs(t *testing.T) {
+	button := fixtureLibrary(t).component("Button")
+	action := button.params[1]
+	if action.name != "action" {
+		t.Fatalf("param 1 = %q", action.name)
+	}
+	anyOf, ok := field(action.schema, "anyOf")
+	if !ok || len(anyOf.(List)) != 3 {
+		t.Errorf("action schema = %s, want ActionExpression's body", MarshalJSON(action.schema))
+	}
+	// A restricted action slot's options are action shapes, not refs.
+	share, _ := field(button.params[3].schema, "anyOf")
+	for _, option := range share.(List) {
+		if _, ok := field(option, "$ref"); ok {
+			t.Errorf("share option %s kept its $ref", MarshalJSON(option))
+		}
+	}
+	// A component slot keeps its refs.
+	items, _ := field(fixtureLibrary(t).component("Table").params[0].schema, "items")
+	if !Equal(items, jsonValue(t, `{"$ref":"#/$defs/Col"}`)) {
+		t.Errorf("Table columns items = %s", MarshalJSON(items))
+	}
+}
+
+func TestNewLibraryNamedTypes(t *testing.T) {
+	lib, err := ParseLibrary([]byte(`{
+		"schema": {
+			"properties": {"Chart": {"$ref": "#/$defs/Chart"}, "Tree": {"$ref": "#/$defs/Tree"}},
+			"$defs": {
+				"Chart": {"type": "object", "properties": {
+					"format": {"$ref": "#/$defs/Format", "default": "pct"},
+					"note": {"type": "string", "default": null}
+				}},
+				"Tree": {"type": "object", "properties": {"node": {"$ref": "#/$defs/Node"}}},
+				"Format": {"type": "string", "enum": ["pct", "abs"], "description": "how"},
+				"Node": {"type": "object", "properties": {"kids": {"type": "array", "items": {"$ref": "#/$defs/Node"}}}},
+				"__schema0": {"type": "object"}
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lib.ComponentNames(); !slices.Equal(got, []string{"Chart", "Tree"}) {
+		t.Errorf("ComponentNames() = %v", got)
+	}
+	format := lib.component("Chart").params[0]
+	want := jsonValue(t, `{"type":"string","enum":["pct","abs"],"description":"how","default":"pct"}`)
+	if !Equal(format.schema, want) || !format.hasDefault || format.def != String("pct") {
+		t.Errorf("format = %s (default %v)", MarshalJSON(format.schema), format.def)
+	}
+	if got := typeName(format.schema); got != `"pct"|"abs"` {
+		t.Errorf("typeName(format) = %q", got)
+	}
+	note := lib.component("Chart").params[1]
+	if !note.hasDefault || note.def != nil {
+		t.Errorf("a null default must count: %+v", note)
+	}
+	// A self-referring shape is inlined once and stays a $ref inside itself.
+	node := lib.component("Tree").params[0].schema
+	kids, _ := field(mapValue(mapField(asMap(node), "properties"), "kids"), "items")
+	if !Equal(kids, jsonValue(t, `{"$ref":"#/$defs/Node"}`)) {
+		t.Errorf("Node kids items = %s", MarshalJSON(kids))
+	}
+}
+
+func TestNewLibraryWithoutProperties(t *testing.T) {
+	lib, err := NewLibrary(jsonValue(t, `{
+		"$defs": {
+			"Card": {"type": "object", "properties": {"go": {"$ref": "#/$defs/ActionExpression"}, "c": {"$ref": "#/$defs/Card"}}},
+			"ActionExpression": {"anyOf": []},
+			"Ping": {"type": "object", "properties": {"n": {"type": "number"}}}
+		},
+		"actions": {"Ping": {"params": {"type": "object", "properties": {"n": {"type": "number"}}}}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lib.ComponentNames(); !slices.Equal(got, []string{"Card"}) {
+		t.Errorf("ComponentNames() = %v: without properties only action names are data", got)
+	}
+	params := lib.component("Card").params
+	if !Equal(params[0].schema, jsonValue(t, `{"anyOf":[]}`)) || !Equal(params[1].schema, jsonValue(t, `{"$ref":"#/$defs/Card"}`)) {
+		t.Errorf("Card params = %s, %s", MarshalJSON(params[0].schema), MarshalJSON(params[1].schema))
+	}
+}
+
+func TestNewLibraryErrors(t *testing.T) {
+	tests := []struct{ name, spec, want string }{
+		{"not an object", `[]`, "not a JSON object"},
+		{"schema not an object", `{"schema": 1}`, "schema is not a JSON object"},
+		{
+			"unknown root", `{"root": "Page", "schema": {"properties": {"Card": {}}, "$defs": {"Card": {}}}}`,
+			`root component "Page" was not found in components. Available components: Card`,
+		},
+		{"function named like a built-in", `{"schema": {"functions": {"Count": {}}}}`, `function "Count" collides`},
+		{
+			"action named like a component", `{"schema": {"properties": {"Card": {}}, "$defs": {"Card": {}}, "actions": {"Card": {}}}}`,
+			`action "Card" collides`,
+		},
+		{"action named like a function", `{"schema": {"functions": {"Go": {}}, "actions": {"Go": {}}}}`, `action "Go" collides`},
+		{"reserved name", `{"schema": {"actions": {"Query": {}}}}`, `action "Query" collides`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseLibrary([]byte(tt.spec))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want one containing %q", err, tt.want)
+			}
+		})
+	}
+	if _, err := ParseLibrary([]byte(`{`)); err == nil {
+		t.Error("ParseLibrary accepted bad JSON")
+	}
+}
+
+func TestBuiltinLibrary(t *testing.T) {
+	lib := builtinLibrary()
+	if len(lib.ComponentNames()) != 0 || lib.Root() != "" {
+		t.Errorf("builtins have components %v, root %q", lib.ComponentNames(), lib.Root())
+	}
+	for _, name := range []string{"Count", "Each", "Run", "ToAssistant", "Reset", "Action"} {
+		if c := lib.call(name); c == nil || !c.builtin {
+			t.Errorf("call(%q) = %+v", name, c)
+		}
+	}
+	if got := lib.call("Filter").params; len(got) != 4 || got[3].name != "value" || got[3].required {
+		t.Errorf("Filter params = %+v", got)
+	}
+}

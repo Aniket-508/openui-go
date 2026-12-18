@@ -1,0 +1,31 @@
+name: Release
+
+# Merging the release pull request tags vX.Y.Z and publishes the GitHub
+# release. proxy.golang.org and pkg.go.dev pick the tag up on first request.
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.head_ref == 'release' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: knope-dev/action@v2.1.2
+        with:
+          version: 0.24.0
+      - name: Tag and publish the release
+        run: knope release --verbose
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Ask the Go proxy to index the new version
+        run: |
+          version=$(sed -n 's|^module .* // \(v[0-9.]*\)$|\1|p' go.mod)
+          curl -fsS "https://proxy.golang.org/github.com/!aniket-508/openui-go/@v/${version}.info"
