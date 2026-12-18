@@ -57,7 +57,7 @@ If a change affects users of the package, add a change file and commit it with y
 knope document-change
 ```
 
-Pick `patch` for fixes and `minor` for features. Until 1.0, breaking changes are `minor` too. Write the summary for people using the package. Docs-only and tooling changes don't need one.
+Knope follows Cargo's rule before 1.0: `major` bumps 0.x.y to 0.(x+1).0, and `minor` and `patch` both bump 0.x.y to 0.x.(y+1). So pick `major` for a breaking change or a feature release and `patch` for a fix. Write the summary for people using the package. Docs-only and tooling changes don't need one.
 
 Releases are automated:
 

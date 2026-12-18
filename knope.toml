@@ -1,3 +1,7 @@
+# The changelog comes from change files only; commit messages aren't release notes.
+[changes]
+ignore_conventional_commits = true
+
 [package]
 versioned_files = ["go.mod"]
 changelog = "CHANGELOG.md"
@@ -31,10 +35,10 @@ type = "CreatePullRequest"
 base = "main"
 
 [workflows.steps.title]
-template = "chore: prepare release $version"
+template = "chore: prepare release v$version"
 
 [workflows.steps.body]
-template = "Merging this pull request tags $version and publishes the GitHub release.\n\n$changelog"
+template = "Merging this pull request tags v$version and publishes the GitHub release.\n\n$changelog"
 
 [[workflows]]
 name = "release"
