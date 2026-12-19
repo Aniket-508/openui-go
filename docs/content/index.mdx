@@ -29,16 +29,15 @@ func show(lib *openuilang.Library, deltas []string) *openuilang.Runtime {
 	stream := openuilang.NewStream(lib)
 	page := openuilang.NewRuntime(lib)
 	for _, delta := range deltas {
-		page.SetProgram(stream.Push(delta), true)
-		draw(page.Tree())
+		serve(page, page.SetProgram(stream.Push(delta), true))
 	}
-	serve(page, page.SetProgram(stream.End(), false))
+	serve(page, page.SetProgram(stream.End(), true))
 	serve(page, page.EndStream()) // queries run from here on
 	return page
 }
 ```
 
-`draw` is your renderer and `serve` carries out [effects](/runtime). Say the model sends this:
+`serve` carries out [effects](/runtime), including redraws. For a whole program, use `serve(page, page.SetProgram(p, false))` instead: queries start immediately, without `EndStream()`. Say the model sends this:
 
 ```text counter.oui
 root = Stack([label, add])

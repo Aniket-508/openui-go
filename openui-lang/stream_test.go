@@ -40,6 +40,49 @@ func TestStreamTrailingStateName(t *testing.T) {
 	}
 }
 
+// Only a read of $d declares it before the final $d grows into $dish.
+func TestStreamEarlierStateRead(t *testing.T) {
+	lib := loadFixtureLibrary(t)
+	for _, tt := range []struct {
+		first string
+		read  bool
+	}{
+		{`"$d"`, false},
+		{`'say \'$d\''`, false},
+		{`{$d: 1}`, false},
+		{`x.$d`, false},
+		{`$d = 1`, false},
+		{`$day`, false},
+		{`$d`, true},
+		{`"$d" + $d`, true},
+	} {
+		s := NewStream(lib)
+		p := s.Push(`root = Stack([Text(` + tt.first + `), Text($d`)
+		if _, ok := p.State.Get("$d"); ok != tt.read {
+			t.Errorf("after %s, state = %s, want $d declared: %v", tt.first, MarshalJSON(p.State), tt.read)
+		}
+		p = s.Push("ish)])")
+		if _, ok := p.State.Get("$dish"); !ok {
+			t.Errorf("after %s, state = %s, missing $dish", tt.first, MarshalJSON(p.State))
+		}
+	}
+}
+
+// A name in a comment or in prose after a fence is not the earlier read
+// at the end of the prepared program.
+func TestStreamIgnoredTrailingName(t *testing.T) {
+	lib := loadFixtureLibrary(t)
+	for _, text := range []string{
+		"root = Stack([Text($d // $d",
+		"```openui\nroot = Stack([Text($d\n```\nSee $d",
+	} {
+		p := NewStream(lib).Push(text)
+		if _, ok := p.State.Get("$d"); !ok {
+			t.Errorf("%q: state = %s, missing $d", text, MarshalJSON(p.State))
+		}
+	}
+}
+
 // While streaming, a statement still being written never replaces a
 // completed one of the same name.
 func TestStreamIncompleteRedefinition(t *testing.T) {
@@ -80,6 +123,22 @@ func TestStreamChunks(t *testing.T) {
 	p = s.Push("lo\")])\n```\nDone.")
 	if p.Root == nil || p.Root.Partial || p.Incomplete || textOf(t, p) != "hello" {
 		t.Errorf("final program: %s incomplete=%v", MarshalJSON(p.Root), p.Incomplete)
+	}
+}
+
+// A late fence keeps the text of a settled statement but changes the
+// following token from prose to a ternary continuation.
+func TestStreamFenceChangesLookahead(t *testing.T) {
+	lib := loadFixtureLibrary(t)
+	s := NewStream(lib)
+	s.Push("$price = true\nHere is the UI:\npreview\n")
+	p := s.Push("```openui\n$price = true\n? 10 : 20\nroot = Stack([])\n```")
+	want := Parse(s.Text(), lib)
+	if d := diffPrograms(p, want); d != "" {
+		t.Errorf("after the fence:\n%s", d)
+	}
+	if d := diffPrograms(s.End(), want); d != "" {
+		t.Errorf("at end:\n%s", d)
 	}
 }
 
@@ -171,6 +230,8 @@ var streamCases = []string{
 	"root = Stack([c])\nc = Card([d])\nd = c\ne = Text(\"x\")",
 	"root = Stack([Text(\"\" + q.v), Button(\"go\", Action([@Run(m)]))])\nq = Query(\"t\", {x: $x}, {v: 1})\nm = Mutation(\"u\", {})\n$x = q.v",
 	"Here:\n```openui\nroot = Stack([a])\na = Text(\"hi\") // c\n```\nDone.",
+	"$price = true\nHere is the UI:\npreview\n```openui\n$price = true\n? 10 : 20\nroot = Stack([])",
+	"```openui\n$price = true\n```\npreview\n```openui\n? 10 : 20\nroot = Stack([])\n```",
 }
 
 // Streaming equals parsing (spec §4): pushed in chunks of any size, every
@@ -236,8 +297,11 @@ func TestStreamPushAfterEnd(t *testing.T) {
 func TestStreamPushCost(t *testing.T) {
 	lib := loadFixtureLibrary(t)
 	// bytes returns what a push allocates once n statements are complete.
-	bytes := func(n int) uint64 {
+	bytes := func(n int, prefix string) uint64 {
 		s := NewStream(lib)
+		if prefix != "" {
+			s.Push(prefix)
+		}
 		for i := range n {
 			s.Push(fmt.Sprintf("t%d = Text(\"item %d\")\n", i, i))
 		}
@@ -252,30 +316,110 @@ func TestStreamPushCost(t *testing.T) {
 	}
 	// Copying the completed statements on every push made it 17 times as
 	// much after 3000 statements as after 100.
-	if few, many := bytes(100), bytes(3000); many > 4*few {
-		t.Errorf("a push allocates %d bytes after 3000 statements, %d after 100", many, few)
+	for _, prefix := range []string{"", "```openui\n"} {
+		if few, many := bytes(100, prefix), bytes(3000, prefix); many > 4*few {
+			t.Errorf("prefix %q: a push allocates %d bytes after 3000 statements, %d after 100", prefix, many, few)
+		}
+	}
+}
+
+func streamPage(n int) string {
+	var text strings.Builder
+	text.WriteString("root = Stack([")
+	for i := range n {
+		fmt.Fprintf(&text, "t%d, ", i)
+	}
+	text.WriteString("])\n")
+	for i := range n {
+		fmt.Fprintf(&text, "t%d = Text(\"item %d \" + $count)\n", i, i)
+	}
+	text.WriteString("$count = 0\n")
+	return text.String()
+}
+
+// Keep every snapshot across appends, a changed last reference, out-of-order
+// resolution and a redefinition. A later push must not modify an older tree,
+// its unresolved suffix, or its growing orphan list.
+func TestStreamSnapshotsStayImmutable(t *testing.T) {
+	lib := loadFixtureLibrary(t)
+	s := NewStream(lib)
+	var snapshots []*Program
+	var sources []string
+	push := func(chunk string) {
+		snapshots = append(snapshots, s.Push(chunk))
+		sources = append(sources, s.Text())
+	}
+	push("root = Stack([")
+	for i := range 36 {
+		push(fmt.Sprintf("t%d, ", i))
+	}
+	push("T")
+	push("itle])\n")
+	for i := range 24 {
+		push(fmt.Sprintf("t%d = Text(\"%d\")\n", i, i))
+	}
+	push("Title = Text(\"Last\")\n")
+	push("orphan = Text(\"ignored\")\n")
+	push("other = Text(\"unused\")\n")
+	push("t30 = Text(\"inserted\")\n")
+	push("t0 = Text(\"changed\")\n")
+	push("root = Stack([other, orphan])\n")
+	s.End()
+	s.Reset()
+	for i, got := range snapshots {
+		if d := diffPrograms(got, Parse(sources[i], lib)); d != "" {
+			t.Fatalf("snapshot %d changed:\n%s", i, d)
+		}
+	}
+}
+
+func TestStreamLongReferenceLists(t *testing.T) {
+	lib := loadFixtureLibrary(t)
+	for _, tail := range []string{"X", "X,", "X()", "x.y", "x + 1", "x y", "$a", "[x]", "x ? a : b"} {
+		src := "root = Stack([" + strings.Repeat("item, ", 24) + tail + "])"
+		s := NewStream(lib)
+		s.Push(src[:len(src)-3])
+		got := s.Push(src[len(src)-3:])
+		if d := diffPrograms(got, Parse(src, lib)); d != "" {
+			t.Errorf("list ending %q:\n%s", tail, d)
+		}
+	}
+}
+
+func TestStreamSnapshotAllocations(t *testing.T) {
+	lib := loadFixtureLibrary(t)
+	text := streamPage(500)
+	// Rebuilding the two full lists and lexer storage on each push cost
+	// over 30 MiB for this page. Leave room for allocator differences.
+	for _, input := range []string{text, "```openui\n" + text + "```"} {
+		var got *Program
+		n := allocated(func() { got = streamed(lib, input, 20) })
+		if n > 20<<20 {
+			t.Errorf("streaming %d bytes allocated %d bytes", len(input), n)
+		}
+		if d := diffPrograms(got, Parse(input, lib)); d != "" {
+			t.Fatal(d)
+		}
 	}
 }
 
 // BenchmarkStreamLong streams a root listing n statements, then the
-// statements, in 20-byte chunks.
+// statements, in 20-byte chunks, with and without a markdown fence.
 func BenchmarkStreamLong(b *testing.B) {
 	lib := loadFixtureLibrary(b)
 	for _, n := range []int{250, 500, 1000, 2000} {
-		var text strings.Builder
-		text.WriteString("root = Stack([")
-		for i := range n {
-			fmt.Fprintf(&text, "t%d, ", i)
+		text := streamPage(n)
+		for _, tc := range []struct{ name, input string }{
+			{"plain", text},
+			{"fenced", "```openui\n" + text + "```"},
+		} {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(len(tc.input)))
+				for b.Loop() {
+					streamed(lib, tc.input, 20)
+				}
+			})
 		}
-		text.WriteString("])\n")
-		for i := range n {
-			fmt.Fprintf(&text, "t%d = Text(\"item %d \" + $count)\n", i, i)
-		}
-		text.WriteString("$count = 0\n")
-		b.Run(fmt.Sprint(n), func(b *testing.B) {
-			for b.Loop() {
-				streamed(lib, text.String(), 20)
-			}
-		})
 	}
 }

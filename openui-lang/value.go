@@ -142,7 +142,9 @@ func (m *Map) order() {
 // arrayIndex reports whether k is an ECMAScript array index: the canonical
 // decimal form of an integer below 2^32-1.
 func arrayIndex(k string) (uint32, bool) {
-	if k == "" || len(k) > 10 || len(k) > 1 && k[0] == '0' {
+	// Most property names are identifiers. Avoid allocating a ParseUint
+	// error for every component prop on every stream update.
+	if k == "" || !isDigit(k[0]) || len(k) > 10 || len(k) > 1 && k[0] == '0' {
 		return 0, false
 	}
 	n, err := strconv.ParseUint(k, 10, 32)

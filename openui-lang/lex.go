@@ -117,7 +117,12 @@ func isWord(c byte) bool      { return isWordStart(c) || isDigit(c) }
 // decision is on an ASCII byte, so walking bytes rather than UTF-16 units,
 // as lang-core does, splits no token differently.
 func tokenize(src string) []token {
-	toks := make([]token, 0, len(src)/4+1)
+	return appendTokens(make([]token, 0, len(src)/4+1), src)
+}
+
+// appendTokens lets a stream reuse lexer storage. Syntax nodes keep token
+// values, not pointers into the token buffer.
+func appendTokens(toks []token, src string) []token {
 	n := len(src)
 	for i := 0; i < n; {
 		c := src[i]

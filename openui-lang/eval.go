@@ -70,9 +70,9 @@ func (b *budget) spendValue(v Value) bool {
 const textBytesPerStep = 64
 
 // weigh returns the work of walking v, stopping once past limit: a step per
-// value in it, a list, object or component counted as often as it is held,
-// and a string's bytes at textBytesPerStep. Evaluation charges it for every
-// value it hands out without building it step by step, such as a $name's
+// value in it, a list, object, component or plan counted as often as it is
+// held, and a string's bytes at textBytesPerStep. Evaluation charges it for
+// every value handed out without building it step by step, such as a $name's
 // value: a list holding the same big list many times over is then as
 // costly to build as to walk, so no later walk (a join, a comparison, a
 // query's args) does work far beyond the steps its program paid.
@@ -97,6 +97,59 @@ func weigh(v Value, limit int) int {
 		}
 	case *Element:
 		w += weigh(v.Props, limit-w)
+	case *Plan:
+		for i := 0; i < v.Len() && w <= limit; i++ {
+			w += weighStep(v.steps[i], limit-w)
+		}
+	}
+	return w
+}
+
+// weighStep counts a step and what it captures. @Set keeps its expression
+// until the click, including any values @Each substituted into it.
+func weighStep(s step, limit int) int {
+	w := 1
+	switch s := s.(type) {
+	case runStep:
+		w += len(s.statement) / textBytesPerStep
+	case openURLStep:
+		w += len(s.url) / textBytesPerStep
+	case toAssistantStep:
+		w += len(s.message) / textBytesPerStep
+		if s.hasContext && w <= limit {
+			w += weigh(s.context, limit-w)
+		}
+	case customStep:
+		w += len(s.name) / textBytesPerStep
+		if w <= limit {
+			w += weigh(s.params, limit-w)
+		}
+	case resetStep:
+		for _, target := range s.targets {
+			if w > limit {
+				break
+			}
+			w += 1 + len(target)/textBytesPerStep
+		}
+	case setStep:
+		w += len(s.target) / textBytesPerStep
+		if w > limit {
+			break
+		}
+		walk(s.value, func(n node) {
+			if w > limit {
+				return
+			}
+			w++
+			switch n := n.(type) {
+			case strNode:
+				w += len(n.v) / textBytesPerStep
+			case litNode:
+				w += weigh(n.v, limit-w)
+			default:
+				// Other nodes carry no literal text or captured value.
+			}
+		})
 	}
 	return w
 }
@@ -230,8 +283,10 @@ func (e *evaluator) eval(n node, schema bool) Value {
 		return member(x, n.field)
 	case indexNode:
 		x, i := e.eval(n.x, false), e.eval(n.index, false)
-		if _, ok := i.(List); ok {
-			// Its text is the key.
+		_, array := x.(List)
+		if _, ok := i.(List); ok && !array {
+			// Only a property key uses the list's text. An array index
+			// goes straight through toNumber, which reads a list as 0.
 			s, ok := e.textOf(i)
 			if !ok {
 				return nil
@@ -454,8 +509,20 @@ func (e *evaluator) builtin(name string, args *Map) Value {
 		case "Sort":
 			cost = weigh(items, e.budget.left()) + len(items)*bits.Len(uint(len(items)))
 		case "Filter":
+			cost = weigh(items, e.budget.left())
+			if len(items) == 0 || cost > e.budget.left() {
+				break
+			}
+			// Bound the weight before multiplying: even two in-budget
+			// lists can cost more than a 32-bit int holds.
 			value, _ := args.Get("value")
-			cost = weigh(items, e.budget.left()) + len(items)*weigh(value, e.budget.left())
+			limit := (e.budget.left() - cost) / len(items)
+			w := weigh(value, limit)
+			if w > limit {
+				e.budget.exhaust()
+				return nil
+			}
+			cost += len(items) * w
 		default:
 			cost = weigh(items, e.budget.left())
 		}
@@ -610,13 +677,29 @@ func (e *evaluator) action(c callNode, def *callDef) *Plan {
 }
 
 // actionList flattens the plans of Action([…]); anything else in the list
-// is dropped.
+// is dropped. Charge every step copied before allocating the result. An
+// overrun anywhere in the list must not leave a runnable prefix.
 func (e *evaluator) actionList(args []node) *Plan {
 	if len(args) == 0 {
 		return &Plan{}
 	}
 	items, _ := e.eval(args[0], false).(List)
-	var steps []step
+	if e.budget.exhausted() {
+		return &Plan{}
+	}
+	n := 0
+	for _, item := range items {
+		if p, ok := item.(*Plan); ok {
+			if !e.budget.spend(p.Len()) {
+				return &Plan{}
+			}
+			n += p.Len()
+		}
+	}
+	if n == 0 {
+		return &Plan{}
+	}
+	steps := make([]step, 0, n)
 	for _, item := range items {
 		if p, ok := item.(*Plan); ok {
 			steps = append(steps, p.steps...)

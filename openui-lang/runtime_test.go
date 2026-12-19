@@ -196,6 +196,43 @@ func TestMutationLifecycle(t *testing.T) {
 	}
 }
 
+func TestLateMutationAfterEdit(t *testing.T) {
+	for _, tt := range []struct {
+		name, edit string
+	}{
+		{"removed", `root = Stack([])`},
+		{"different tool", strings.Replace(mutationPage, "createTicket", "archiveTicket", 1)},
+		{"different arguments", strings.Replace(mutationPage, "title: $title", `title: "Another"`, 1)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := mount(t, mutationPage)
+			old := onlyFetch(t, p.click("create", ""))
+			p.rt.SetProgram(Parse(tt.edit, p.rt.lib), false)
+			if out := p.rt.Deliver(old.ID, String("late"), nil, t0); len(out) != 0 {
+				t.Fatalf("obsolete mutation resumed its action: %+v", out)
+			}
+			if tt.name != "removed" {
+				if got := p.show("status"); got != `"idle:"` {
+					t.Fatalf("replacement status = %s", got)
+				}
+				next := onlyFetch(t, p.click("create", ""))
+				if out := p.rt.Deliver(next.ID, nil, nil, t0); len(events(out)) != 1 {
+					t.Fatalf("replacement did not finish: %+v", out)
+				}
+			}
+		})
+	}
+}
+
+func TestUnchangedMutationSurvivesReparse(t *testing.T) {
+	p := mount(t, mutationPage)
+	f := onlyFetch(t, p.click("create", ""))
+	p.rt.SetProgram(Parse(mutationPage, p.rt.lib), false)
+	if out := p.rt.Deliver(f.ID, nil, nil, t0); len(events(out)) != 1 {
+		t.Fatalf("unchanged action did not finish: %+v", out)
+	}
+}
+
 func TestMutationDataVisible(t *testing.T) {
 	p := mount(t, mutationPage)
 	f := onlyFetch(t, p.click("create", ""))
@@ -326,6 +363,112 @@ b = Query("orders", {user: a.id}, {rows: []})
 	}
 }
 
+func TestQueryDefaultsTrackDeliveredResults(t *testing.T) {
+	p := testPage{t, NewRuntime(fixtureLibrary(t))}
+	src := `root = Stack([label])
+label = Text(a.name)
+a = Query("slow", {}, {name: b.name})
+b = Query("fast", {}, {name: "loading"})`
+	fs := fetches(p.rt.SetProgram(Parse(src, p.rt.lib), false))
+	if len(fs) != 2 || p.show("label") != `"loading"` {
+		t.Fatalf("initial fetches = %+v, label = %s", fs, p.show("label"))
+	}
+	if out := p.rt.Deliver(fs[1].ID, jsonValue(t, `{"name":"ready"}`), nil, t0); len(fetches(out)) != 0 {
+		t.Errorf("reading a default triggered another fetch: %+v", out)
+	}
+	if got := p.show("label"); got != `"ready"` {
+		t.Errorf("stale default: %s", got)
+	}
+}
+
+func TestRefreshSharedQuery(t *testing.T) {
+	lib := fixtureLibrary(t)
+	src := `root = Stack([Text(a.name), Text(b.name)])
+a = Query("same", {}, {})
+b = Query("same", {}, {})`
+	rt := NewRuntime(lib)
+	first := onlyFetch(t, rt.SetProgram(Parse(src, lib), false))
+	rt.Deliver(first.ID, nil, nil, t0)
+	f := onlyFetch(t, rt.Refresh())
+	if out := rt.Deliver(f.ID, nil, nil, t0); len(fetches(out)) != 0 {
+		t.Errorf("one refresh started a second fetch: %+v", out)
+	}
+	f = onlyFetch(t, rt.Refresh())
+	if out := rt.Refresh(); len(fetches(out)) != 0 {
+		t.Fatalf("refresh did not wait for in-flight fetch: %+v", out)
+	}
+	next := onlyFetch(t, rt.Deliver(f.ID, nil, nil, t0))
+	if out := rt.Deliver(next.ID, nil, nil, t0); len(fetches(out)) != 0 {
+		t.Errorf("queued refresh ran twice: %+v", out)
+	}
+}
+
+func TestRunSharedQueryOnce(t *testing.T) {
+	p := testPage{t, NewRuntime(fixtureLibrary(t))}
+	src := `root = Stack([button])
+button = Button("Reload", Action([@Run(a), @Run(b)]))
+a = Query("same", {}, {})
+b = Query("same", {}, {})`
+	first := onlyFetch(t, p.rt.SetProgram(Parse(src, p.rt.lib), false))
+	p.rt.Deliver(first.ID, nil, nil, t0)
+	f := onlyFetch(t, p.click("button", ""))
+	if out := p.rt.Deliver(f.ID, nil, nil, t0); len(fetches(out)) != 0 {
+		t.Errorf("shared action fetched again: %+v", out)
+	}
+}
+
+func TestQueuedRefreshWaitsForStream(t *testing.T) {
+	lib := fixtureLibrary(t)
+	rt := NewRuntime(lib)
+	prog := Parse(filterPage, lib)
+	f := onlyFetch(t, rt.SetProgram(prog, false))
+	rt.Refresh()
+	rt.SetProgram(prog, true)
+	if out := rt.Deliver(f.ID, nil, nil, t0); len(fetches(out)) != 0 {
+		t.Fatalf("refreshed while streaming: %+v", out)
+	}
+	if next := onlyFetch(t, rt.EndStream()); next.Tool != "list" {
+		t.Fatalf("unexpected tool: %s", next.Tool)
+	}
+}
+
+func TestSharedQueryAfterEdit(t *testing.T) {
+	p := testPage{t, NewRuntime(fixtureLibrary(t))}
+	src := `root = Stack([label])
+label = Text(a.name + ":" + b.name)
+a = Query("same", {}, {name:"a"})
+b = Query("same", {}, {name:"b"})`
+	f := onlyFetch(t, p.rt.SetProgram(Parse(src, p.rt.lib), false))
+	edited := strings.Replace(src, `"same"`, `"other"`, 1)
+	g := onlyFetch(t, p.rt.SetProgram(Parse(edited, p.rt.lib), false))
+	p.rt.Deliver(f.ID, jsonValue(t, `{"name":"first"}`), nil, t0)
+	if got := p.show("label"); got != `"a:first"` {
+		t.Fatalf("shared answer went to the wrong query: %s", got)
+	}
+	p.rt.Deliver(g.ID, jsonValue(t, `{"name":"second"}`), nil, t0)
+	if got := p.show("label"); got != `"second:first"` {
+		t.Errorf("after both deliveries: %s", got)
+	}
+}
+
+func TestQueryStatusSharedDependencies(t *testing.T) {
+	lib := fixtureLibrary(t)
+	var src strings.Builder
+	src.WriteString("root = Stack([])\nq0 = Query(\"start\", {}, null)\nq1 = Query(\"one\", {a:q0}, null)\n")
+	for i := 2; i <= 32; i++ {
+		fmt.Fprintf(&src, "q%d = Query(\"t%d\", {a:q%d, b:q%d}, null)\n", i, i, i-1, i-2)
+	}
+	rt := NewRuntime(lib)
+	f := onlyFetch(t, rt.SetProgram(Parse(src.String(), lib), false))
+	if loading, _ := rt.QueryStatus("q32"); !loading {
+		t.Fatal("pending ancestor not reported")
+	}
+	rt.Deliver(f.ID, nil, errors.New("offline"), t0)
+	if loading, _ := rt.QueryStatus("q32"); loading {
+		t.Fatal("failed ancestor still reported as pending")
+	}
+}
+
 func TestQueryCycleNeverRuns(t *testing.T) {
 	lib := fixtureLibrary(t)
 	rt := NewRuntime(lib)
@@ -372,6 +515,26 @@ func TestRefreshInterval(t *testing.T) {
 	rt.SetProgram(Parse("root = Stack([Metric(\"N\", @Count(t.rows))])\nt = Query(\"list\", {}, {rows: []})\n", lib), false)
 	if f := fetches(rt.Tick(t0.Add(time.Hour))); len(f) > 0 {
 		t.Errorf("tick fetched %+v after the interval went", f)
+	}
+}
+
+func TestRefreshQueueAfterEdit(t *testing.T) {
+	lib := fixtureLibrary(t)
+	rt := NewRuntime(lib)
+	src := "root = Stack([])\na = Query(\"a\", {}, null, 20)\nb = Query(\"b\", {}, null, 10)\nc = Query(\"c\", {}, null, 30)"
+	for _, f := range fetches(rt.SetProgram(Parse(src, lib), false)) {
+		rt.Deliver(f.ID, nil, nil, t0)
+	}
+	// Remove the earliest query and move another ahead of the rest.
+	src = strings.Replace(src, "b = Query(\"b\", {}, null, 10)\n", "", 1)
+	src = strings.Replace(src, "null, 30", "null, 5", 1)
+	out := rt.SetProgram(Parse(src, lib), false)
+	if !hasEffect(out, WakeEffect{At: t0.Add(5 * time.Second)}) {
+		t.Fatalf("missing updated wake: %+v", out)
+	}
+	out = rt.Tick(t0.Add(5 * time.Second))
+	if f := onlyFetch(t, out); f.Tool != "c" || !hasEffect(out, WakeEffect{At: t0.Add(20 * time.Second)}) {
+		t.Fatalf("wrong refresh order: %+v", out)
 	}
 }
 
@@ -743,23 +906,59 @@ func TestAnswerReappliesOnlyReaders(t *testing.T) {
 }
 
 func BenchmarkAnswerQueryChain(b *testing.B) {
-	const n = 400
+	benchmarkQueries(b, false)
+}
+
+func BenchmarkQueryFanOut(b *testing.B) {
+	benchmarkQueries(b, true)
+}
+
+func benchmarkQueries(b *testing.B, fanOut bool) {
 	lib := loadFixtureLibrary(b)
-	var src strings.Builder
-	src.WriteString("root = Stack([Text(\"x\")])\nq0 = Query(\"t\", {}, {v: 0})\n")
-	for k := 1; k < n; k++ {
-		fmt.Fprintf(&src, "q%d = Query(\"t\", {x: q%d.v}, {v: 0})\n", k, k-1)
+	for _, n := range []int{40, 400, 1600} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			var src strings.Builder
+			src.WriteString("root = Stack([])\nq0 = Query(\"t\", {}, {v: 0})\n")
+			for k := 1; k < n; k++ {
+				parent := k - 1
+				if fanOut {
+					parent = 0
+				}
+				// Each pair of siblings shares a key.
+				fmt.Fprintf(&src, "q%d = Query(\"t%d\", {x: q%d.v}, {v: 0})\n", k, (k+1)/2, parent)
+			}
+			p := Parse(src.String(), lib)
+			b.ReportAllocs()
+			for b.Loop() {
+				rt := NewRuntime(lib)
+				queue := rt.SetProgram(p, false)
+				for i := 0; i < len(queue); i++ {
+					if f, ok := queue[i].(FetchEffect); ok {
+						result := NewMap(1)
+						result.Set("v", Number(f.ID))
+						queue = append(queue, rt.Deliver(f.ID, result, nil, t0)...)
+					}
+				}
+			}
+		})
 	}
-	p := Parse(src.String(), lib)
-	for b.Loop() {
-		rt := NewRuntime(lib)
-		queue := fetches(rt.SetProgram(p, false))
-		for i := 0; len(queue) > 0; i++ {
-			f := queue[0]
-			result := NewMap(1)
-			result.Set("v", Number(i))
-			queue = append(queue[1:], fetches(rt.Deliver(f.ID, result, nil, t0))...)
-		}
+}
+
+func BenchmarkRuntimeTree(b *testing.B) {
+	lib := loadFixtureLibrary(b)
+	for _, tt := range []struct{ name, arg string }{{"static", `"static"`}, {"dynamic", `$label`}} {
+		b.Run(tt.name, func(b *testing.B) {
+			src := "$label = \"dynamic\"\nroot = Stack([" + strings.Repeat("Text("+tt.arg+"),", 500) + "])"
+			rt := NewRuntime(lib)
+			rt.SetProgram(Parse(src, lib), false)
+			if root, problems := rt.Tree(); root == nil || len(problems) != 0 || len(root.Prop("children").(List)) != 500 {
+				b.Fatalf("invalid benchmark tree: %+v", problems)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				rt.Tree()
+			}
+		})
 	}
 }
 

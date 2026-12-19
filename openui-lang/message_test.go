@@ -148,6 +148,13 @@ func TestMessageJSONRoundTrip(t *testing.T) {
 	attrs.Set("library", String("support@1.2.0"))
 	for _, m := range []Message{
 		{Content: "root = Stack([])", Context: jsonValue(t, `{"state":{"$tab":"a"},"n":[1,null]}`), Attributes: attrs, End: true},
+		{
+			Content:    "first]]>openui:content?x=1\nsecond\n]]>openui:end",
+			Context:    jsonValue(t, `{"$note":"typed ]]>openui:content?library=other","$text":"null"}`),
+			Attributes: attrs,
+		},
+		{Content: "a\n]]>openui:context\nb", Context: String("null"), Attributes: attrs, End: true},
+		{Content: "x", Context: String(`{"n":1}`), Attributes: attrs},
 		{Content: "x", Context: String("raw"), Attributes: NewMap(0)},
 		{Content: "", Attributes: NewMap(0)},
 	} {

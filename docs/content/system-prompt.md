@@ -67,6 +67,6 @@ prompt := lib.SystemPrompt(openuilang.PromptOptions{
 
 ## Send the conversation
 
-Put the prompt in the system message on your server, and keep model keys there too. In history, send the model's earlier replies as the OpenUI Lang it wrote. A [stored message](/runtime#store-and-restore-a-page)'s marker lines are for the host only: send `ReadMessage(raw, false).Content`.
+Put the prompt in the system message on your server, and keep model keys there too. In history, send only the `Content` of each [stored message](/runtime#store-and-restore-a-page): the OpenUI Lang the model wrote. Decode JSON with `encoding/json`; use `ReadMessage(raw, false)` only for lang-core's marker format.
 
 When a reply had problems, send them in the next request. [`FormatProblems`](/checking#ask-the-model-to-fix-it) phrases them for the model.

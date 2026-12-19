@@ -32,7 +32,7 @@ It is the Go counterpart of the Rust [`openui-lang`](https://github.com/wenod/op
 
 - ✅ **Spec complete.** Implements OpenUI Lang 1.1 and passes all 59 official program fixtures and all 12 interaction fixtures, unmodified.
 - 🔬 **Tested against the original.** A differential test runs the official lang-core in a JavaScript engine next to this package, on every fixture and on generated programs, and compares the results.
-- ⚡ **Streams for real.** Completed statements are parsed once. Every chunk gives a valid tree, and the final tree equals a whole parse, whatever the chunk boundaries.
+- ⚡ **Streams for real.** The parser reuses completed statements. Every chunk gives a valid tree, and the final tree equals a whole parse, whatever the chunk boundaries.
 - 🧭 **No I/O, no UI.** The runtime never calls a tool, opens a URL or talks to the model. It returns effects and your app carries them out, so authorization stays with the host.
 - 🧾 **Prompt included.** `Library.SystemPrompt` writes, byte for byte, the system prompt lang-core's `generateSystemPrompt` writes, without Node.
 - 🛡️ **Safe on untrusted output.** Nothing panics on any input, and nesting, size and evaluation steps are bounded. Invalid statements are dropped while the rest still renders.
@@ -78,28 +78,38 @@ func main() {
 	stream := openuilang.NewStream(lib)
 	page := openuilang.NewRuntime(lib)
 
+	// This counter only redraws. Print each change once.
+	var last string
+	serve := func(effects []openuilang.Effect) {
+		for _, effect := range effects {
+			if _, ok := effect.(openuilang.RedrawEffect); !ok {
+				log.Fatalf("unexpected effect: %T", effect)
+			}
+			tree, _ := page.Tree()
+			if text := string(openuilang.MarshalJSON(tree)); text != last {
+				fmt.Println(text)
+				last = text
+			}
+		}
+	}
+
 	// Feed the model's reply as it arrives. Each chunk gives a valid tree.
 	for _, chunk := range []string{
 		"root = Stack([label, add])\n$count = 0\n",
 		`label = Text("Clicked " + $count + " times")` + "\n",
 		`add = Button("Add", @Set($count, $count + 1))`,
 	} {
-		page.SetProgram(stream.Push(chunk), true)
-		tree, _ := page.Tree()
-		fmt.Println(string(openuilang.MarshalJSON(tree)))
+		serve(page.SetProgram(stream.Push(chunk), true))
 	}
 
-	// The reply is complete: buttons act and queries run from here on.
-	page.SetProgram(stream.End(), false)
-	page.EndStream()
+	// Install the final parse before letting queries start.
+	serve(page.SetProgram(stream.End(), true))
+	serve(page.EndStream())
 
 	// A click runs the plan the button's action prop holds.
 	tree, _ := page.Tree()
 	add := tree.Prop("children").(openuilang.List)[1].(*openuilang.Element)
-	page.Act("Add", "", add.Prop("action").(*openuilang.Plan))
-
-	tree, _ = page.Tree()
-	fmt.Println(string(openuilang.MarshalJSON(tree)))
+	serve(page.Act("Add", "", add.Prop("action").(*openuilang.Plan)))
 }
 ```
 
@@ -113,6 +123,8 @@ With the three-component `library.json` from the [package examples](openui-lang/
 ```
 
 A reference to a statement that hasn't arrived yet renders nothing until it does, which is why the first tree is empty.
+
+For a streamed reply, keep `streaming` set to `true` through `stream.End()`. The parser is done, but the runtime waits for `page.EndStream()` to start queries. For a whole program or a completed edit, use `serve(page.SetProgram(p, false))` instead: **that call starts queries immediately**. Handle its effects; a later `EndStream()` isn't needed and won't replay a missed fetch.
 
 ### Carry out effects
 
@@ -130,8 +142,9 @@ func serve(page *openuilang.Runtime, effects []openuilang.Effect) {
 				result, err := callTool(e.Tool, e.Args, e.Mutation)
 				next = append(next, page.Deliver(e.ID, result, err, time.Now())...)
 			case openuilang.WakeEffect: // a query refreshes at e.At
-				wakeAt(e.At) // then call page.Tick(time.Now())
+				wakeAt(e.At) // then serve(page, page.Tick(time.Now()))
 			case openuilang.EventEffect: // @ToAssistant, @OpenUrl, custom actions
+				e.FormState = nil // don't forward page state by default
 				send(e.Event)
 			case openuilang.RedrawEffect:
 				redraw() // page.Tree() changed
@@ -151,7 +164,13 @@ func submit(page *openuilang.Runtime, form, label string, plan *openuilang.Plan)
 }
 ```
 
-`callTool`, `wakeAt`, `send`, `redraw` and `focus` are your app's. Runnable examples for parsing, streaming, merging, the runtime and the system prompt are on [pkg.go.dev](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#pkg-examples).
+`callTool`, `wakeAt`, `send`, `redraw` and `focus` are your app's. Runnable examples are on [pkg.go.dev](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#pkg-examples).
+
+**Filter events before forwarding them.** A form name is not a privacy boundary. `Event.FormState` contains just the named form when it has a field map in the store. Otherwise it contains the **whole store**, even for a named form with only bound inputs: `SetState` writes `$variables`, not form fields. Send only the fields and parameters the recipient should see.
+
+### Store a response
+
+For arbitrary UTF-8 model output and JSON state, use `encoding/json` to marshal and unmarshal a `Message` directly. See [store and restore a page](docs/content/runtime.md#store-and-restore-a-page). `WriteMessage` and `ReadMessage` implement lang-core's marker format for interoperability. It doesn't escape markers: even `]]>openui:content?` inside a string can start a new section, and a string context like `"null"` reads back as null.
 
 ## API at a glance
 
@@ -160,7 +179,8 @@ func submit(page *openuilang.Runtime, form, label string, plan *openuilang.Plan)
 | `ParseLibrary`, `NewLibrary`, `Library` | Read a LibrarySpec: components, prop schemas, functions and actions |
 | `Parse`, `NewStream`, `Program` | Parse a whole program or a stream of chunks; list its statements, queries and mutations |
 | `NewRuntime`, `Runtime`, `Effect`, `Event` | Evaluate the tree with state and query results, validate forms, run actions |
-| `Runtime.Snapshot`, `Runtime.Restore`, `ReadMessage`, `WriteMessage` | Store a response with its state and bring it back |
+| `Runtime.Snapshot`, `Runtime.Restore`, `Message` | Store a response with its state and bring it back |
+| `ReadMessage`, `WriteMessage` | Exchange messages in lang-core's marker format |
 | `Merge` | Apply an edit-mode patch, where the model sends only the statements it changed |
 | `Check`, `Policy`, `FormatProblems` | Validate a program against a library and a policy (no mutations, only these tools), with problems phrased for the model to fix |
 | `Library.SystemPrompt`, `PromptOptions` | Write the system prompt |
@@ -180,8 +200,8 @@ flowchart LR
   host -->|tool results, ticks| runtime
 ```
 
-- **Incremental.** `Stream` keeps the statements it has finished and re-parses only the unfinished tail, closing open strings and brackets to read it.
-- **Spec-timed.** Queries and mutations run only after `EndStream`, as §4.6 requires; renderers should keep action buttons disabled until then. A stale query result is dropped, a failed mutation stops the rest of its action, and `@Set` reads the state at the moment it runs.
+- **Incremental.** `Stream` normally reuses completed statements and reparses the unfinished tail, closing open strings and brackets to read it. Long unfinished statements and Markdown fences can make many small pushes much more expensive than one parse.
+- **Spec-timed.** Keep action buttons disabled while streaming. Queries start when the runtime leaves streaming mode; mutations need `@Run`. A stale query result is dropped, a failed mutation stops the rest of its action, and `@Set` reads the state at the moment it runs.
 - **Effects, not side effects.** Fetches, events, wake-ups and redraws come back as values. The host decides which tools may run and where events go.
 
 ## Spec coverage

@@ -46,11 +46,20 @@ func classify(raw rawStatement, expr node) statement {
 }
 
 // parseStatements returns the statements of prepared text, each parsed.
-func parseStatements(text string) []statement {
-	raws := splitStatements(tokenize(text))
+// If a state name is still growing, note the statement whose first read
+// of that name is the partial one. An earlier read still declares it.
+func parseStatements(tokens []token, partial *partialRef, refs *[]node) []statement {
+	raws := splitStatements(tokens)
 	out := make([]statement, len(raws))
 	for i, raw := range raws {
-		out[i] = classify(raw, parseExpression(raw.tokens))
+		p := exprParser{refs: refs}
+		if partial != nil {
+			p.findState = partial.name
+		}
+		out[i] = classify(raw, p.parse(raw.tokens))
+		if partial != nil && p.firstRead == partial.start {
+			partial.statement = raw.id
+		}
 	}
 	return out
 }
@@ -289,7 +298,7 @@ func parse(text string, lib *Library, b *budget) *Program {
 		return emptyProgram(true)
 	}
 	closed, incomplete := autoClose(prepared)
-	list := parseStatements(closed)
+	list := parseStatements(tokenize(closed), nil, nil)
 	if len(list) == 0 {
 		return emptyProgram(incomplete)
 	}
@@ -301,10 +310,11 @@ func parse(text string, lib *Library, b *budget) *Program {
 }
 
 // partialRef is a $name ending streamed text, which may still grow ($d of
-// $dishes), and the pending statements it is in: it declares no state yet.
+// $dishes), its byte offset and the statement where it declares no state yet.
 type partialRef struct {
-	name       string
-	statements map[string]bool
+	name      string
+	start     int
+	statement string
 }
 
 // componentCall returns the name of a call to a library component: not an
@@ -377,6 +387,9 @@ func build(t *stmtTable, pending []statement, partial *partialRef, incomplete bo
 		m.rep.push(root, "", noRoot{noRootMissing})
 	}
 	if hasEntry {
+		if work := memo.work; work != nil {
+			p.Orphans = work.orphans.buf
+		}
 		for i, s := range p.stmts.all() {
 			if s.kind == stmtValue && i != entryPos && !m.reached[i] {
 				p.Orphans = append(p.Orphans, s.id)
@@ -384,6 +397,10 @@ func build(t *stmtTable, pending []statement, partial *partialRef, incomplete bo
 		}
 	}
 	p.Unresolved = m.unresolved
+	if work := memo.work; work != nil {
+		p.Unresolved = work.unresolved.publish(m.unresolved)
+		p.Orphans = work.orphans.publish(p.Orphans)
+	}
 	p.Errors = m.rep.errors
 	return p
 }
@@ -444,7 +461,7 @@ func at(ns []node, i int) node {
 }
 
 // autoDeclare declares with null every $name stmts use and do not declare
-// (spec §5.1), in the order met, except a partialRef in the statements it
+// (spec §5.1), in the order met, except a partialRef in the statement it
 // ends. t holds the completed statements of stmts, whose names it keeps
 // from one build of a stream to the next.
 func autoDeclare(state *Map, t *stmtTable, stmts *statements, partial *partialRef) {
@@ -455,7 +472,7 @@ func autoDeclare(state *Map, t *stmtTable, stmts *statements, partial *partialRe
 	}
 	declareIn := func(s statement) {
 		walk(s.expr, func(n node) {
-			if x, ok := n.(stateNode); ok && (partial == nil || partial.name != x.name || !partial.statements[s.id]) {
+			if x, ok := n.(stateNode); ok && (partial == nil || partial.name != x.name || partial.statement != s.id) {
 				declare(x.name)
 			}
 		})

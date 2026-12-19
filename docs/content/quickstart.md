@@ -95,32 +95,42 @@ func main() {
 	stream := openuilang.NewStream(lib)
 	page := openuilang.NewRuntime(lib)
 
+	// This counter only redraws. Print each change once.
+	var last string
+	serve := func(effects []openuilang.Effect) {
+		for _, effect := range effects {
+			if _, ok := effect.(openuilang.RedrawEffect); !ok {
+				log.Fatalf("unexpected effect: %T", effect)
+			}
+			tree, _ := page.Tree()
+			if text := string(openuilang.MarshalJSON(tree)); text != last {
+				fmt.Println(text)
+				last = text
+			}
+		}
+	}
+
 	// Feed the model's reply as it arrives. Each chunk gives a valid tree.
 	for _, chunk := range []string{
 		"root = Stack([label, add])\n$count = 0\n",
 		`label = Text("Clicked " + $count + " times")` + "\n",
 		`add = Button("Add", @Set($count, $count + 1))`,
 	} {
-		page.SetProgram(stream.Push(chunk), true)
-		tree, _ := page.Tree()
-		fmt.Println(string(openuilang.MarshalJSON(tree)))
+		serve(page.SetProgram(stream.Push(chunk), true))
 	}
 
-	// The reply is complete: queries run from here on.
-	page.SetProgram(stream.End(), false)
-	page.EndStream()
+	// Install the final parse before letting queries start.
+	serve(page.SetProgram(stream.End(), true))
+	serve(page.EndStream())
 
 	// A click runs the plan the button's action prop holds.
 	tree, _ := page.Tree()
 	add := tree.Prop("children").(openuilang.List)[1].(*openuilang.Element)
-	page.Act("Add", "", add.Prop("action").(*openuilang.Plan))
-
-	tree, _ = page.Tree()
-	fmt.Println(string(openuilang.MarshalJSON(tree)))
+	serve(page.Act("Add", "", add.Prop("action").(*openuilang.Plan)))
 }
 ```
 
-This program has no queries or events, so it can ignore the effects each call returns. A real host [carries them out](/runtime).
+`stream.End()` finishes parsing. `page.EndStream()` lets queries start. For a whole program instead of a stream, `serve(page.SetProgram(p, false))` starts queries immediately; skip `EndStream()`. This counter only needs redraws. A host with queries or events [handles those effects too](/runtime).
 
 ## Run it
 

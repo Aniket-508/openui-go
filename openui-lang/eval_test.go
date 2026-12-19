@@ -50,6 +50,8 @@ func TestEvalJSSemantics(t *testing.T) {
 		{`"abc"[1]`, String("b")},
 		{`[1, 2][1.5]`, nil},
 		{`[1, 2]["1"]`, Number(2)},
+		{`[1, 2][[1]]`, Number(1)},
+		{`"ab"[[1]]`, String("b")},
 		{`[1, 2][-1]`, nil},
 		{`{a: 1}["a"]`, Number(1)},
 		{`{a: 1}.b`, nil},

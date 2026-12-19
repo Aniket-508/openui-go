@@ -39,14 +39,24 @@ func Check(text string, lib *Library, policy Policy) (*Program, []Problem) {
 	// Parsing reported running out already.
 	parsed := b.exhausted()
 	r := report{lib: lib}
+	queries := p.queries
+	tools := toolCheck{names: policy.Tools}
+	// A single query or a short list is cheaper to scan than to index.
+	if len(queries) > 1 && len(policy.Tools) > 8 {
+		tools.allowed = make(map[string]bool, len(policy.Tools))
+		for _, name := range policy.Tools {
+			tools.allowed[name] = true
+		}
+	}
 	for _, s := range p.stmts.all() {
-		id := s.id
-		r.current = id
+		r.current = s.id
 		switch {
 		case s.kind == stmtMutation && policy.NoMutations:
 			r.push("Mutation", "", notAllowed{policy.Hint})
 		case s.kind == stmtQuery && policy.Tools != nil:
-			checkTool(&r, p, id, policy.Tools)
+			// declarations materializes one query per stmtQuery in this order.
+			tools.check(&r, queries[0].tool)
+			queries = queries[1:]
 		}
 		if policy.NoRun && callsRun(s.expr) {
 			r.push("Run", "", notAllowed{policy.Hint})
@@ -62,21 +72,26 @@ func Check(text string, lib *Library, policy Policy) (*Program, []Problem) {
 	return p, b.problems(problems)
 }
 
-// checkTool checks the tool of the query statement id against tools.
-func checkTool(r *report, p *Program, id string, tools []string) {
-	for i := range p.queries {
-		if p.queries[i].id != id {
-			continue
-		}
-		tool, ok := p.queries[i].tool.(strNode)
-		switch {
-		case !ok:
-			r.push("Query", "/tool", notAllowed{`A Query's tool is a string literal, e.g. Query("runs", {}, [])`})
-		case !slices.Contains(tools, tool.v):
-			r.push(tool.v, "/tool", unknownTool{tools})
-		}
+// toolCheck keeps the policy's order for the hint, built only on a miss.
+type toolCheck struct {
+	names   []string
+	allowed map[string]bool
+	hint    string
+}
+
+func (t *toolCheck) check(r *report, n node) {
+	tool, ok := n.(strNode)
+	if !ok {
+		r.push("Query", "/tool", notAllowed{`A Query's tool is a string literal, e.g. Query("runs", {}, [])`})
 		return
 	}
+	if t.allowed[tool.v] || t.allowed == nil && slices.Contains(t.names, tool.v) {
+		return
+	}
+	if t.hint == "" {
+		t.hint = "Tools: " + strings.Join(t.names, ", ")
+	}
+	r.push(tool.v, "/tool", unknownTool{t.hint})
 }
 
 // callsRun reports an @Run call anywhere in n.
@@ -104,7 +119,7 @@ type defaultsPage struct {
 
 func (h *defaultsPage) state(name string) Value {
 	v, _ := h.p.State.Get(name)
-	return v
+	return unwrapField(v)
 }
 
 func (h *defaultsPage) result(name string) Value {

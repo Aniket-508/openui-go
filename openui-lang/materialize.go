@@ -68,11 +68,15 @@ type memoStep struct {
 }
 
 // memoCache holds the statements a program materialized, a stream's across
-// its builds: completed statements are materialized once, which keeps a
-// long stream linear.
+// its builds. Only a stream keeps scratch space and shared child lists.
 type memoCache struct {
 	entries map[memoKey]*memoEntry
 	build   int
+	work    *streamWork
+	// An unchanged list expression can grow a shared prefix of child
+	// elements. Don't merge unrelated list literals with equal contents.
+	listStart *node
+	children  List
 }
 
 func newMemoCache() *memoCache {
@@ -113,6 +117,9 @@ type materializer struct {
 	// the value statements left out, the entry aside, are the orphans.
 	reached  []bool
 	visiting map[string]bool
+	// Share only one large list per build. Two independent list literals
+	// in the same tree must never acquire the same identity.
+	sharedList bool
 	// memo materializes a statement used many times once, so it costs its
 	// size once and reports its problems once; local does for those that
 	// reach a pending statement, which change from build to build.
@@ -133,14 +140,24 @@ type materializer struct {
 // holds, keeping memo for the next build.
 func newMaterializer(stmts *statements, index map[string]int, lib *Library, partial bool, memo *memoCache) *materializer {
 	memo.build++
+	var reached []bool
+	var unresolved []string
+	if work := memo.work; work != nil {
+		work.reached = slices.Grow(work.reached[:0], stmts.len)[:stmts.len]
+		clear(work.reached)
+		reached, unresolved = work.reached, work.unresolved.buf
+	} else {
+		reached = make([]bool, stmts.len)
+	}
 	return &materializer{
-		stmts:    stmts,
-		index:    index,
-		lib:      lib,
-		rep:      report{lib: lib, partial: partial},
-		reached:  make([]bool, stmts.len),
-		visiting: make(map[string]bool),
-		memo:     memo,
+		stmts:      stmts,
+		index:      index,
+		lib:        lib,
+		rep:        report{lib: lib, partial: partial},
+		reached:    reached,
+		unresolved: unresolved,
+		visiting:   make(map[string]bool),
+		memo:       memo,
 	}
 }
 
@@ -667,7 +684,31 @@ func (m *materializer) valueIn(n node) Value {
 // list materializes a list. A component that was dropped and a reference
 // that did not resolve leave no hole.
 func (m *materializer) list(n listNode) Value {
-	out := make(List, 0, len(n.items))
+	// Resolve into scratch first: a large list of forward references may
+	// have only a handful of visible children.
+	work := m.memo.work
+	if work == nil || m.sharedList || len(n.items) < shareListAt {
+		return m.listInto(make(List, 0, len(n.items)), n)
+	}
+	m.sharedList = true
+	items := m.listInto(work.children, n)
+	if len(items) == 0 {
+		return List{}
+	}
+	last := m.memo.children
+	if m.memo.listStart == &n.items[0] && len(items) >= len(last) && slices.EqualFunc(items[:len(last)], last, sameValue) {
+		// Only extend beyond the end seen by any previous reader.
+		last = append(last, items[len(last):]...)
+	} else {
+		last = slices.Clone(items)
+	}
+	clear(items)
+	work.children = items[:0]
+	m.memo.listStart, m.memo.children = &n.items[0], last
+	return slices.Clip(last)
+}
+
+func (m *materializer) listInto(out List, n listNode) List {
 	for _, item := range n.items {
 		if _, ok := item.(missingNode); ok {
 			continue

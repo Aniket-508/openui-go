@@ -18,7 +18,8 @@ import openuilang "github.com/Aniket-508/openui-go/openui-lang"
 | [`ParseLibrary`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#ParseLibrary), [`NewLibrary`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#NewLibrary), [`Library`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Library) | Read a [LibrarySpec](/library-spec): components, prop schemas, functions and actions |
 | [`Parse`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Parse), [`NewStream`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#NewStream), [`Program`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Program) | Parse a whole program or a [stream](/streaming) of chunks; list its statements, queries and mutations |
 | [`NewRuntime`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#NewRuntime), [`Runtime`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Runtime), [`Effect`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Effect), [`Event`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Event) | Evaluate the tree with state and query results, validate forms, [run actions](/runtime) |
-| [`Runtime.Snapshot`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Runtime.Snapshot), [`Runtime.Restore`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Runtime.Restore), [`ReadMessage`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#ReadMessage), [`WriteMessage`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#WriteMessage) | [Store a response](/runtime#store-and-restore-a-page) with its state and bring it back |
+| [`Runtime.Snapshot`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Runtime.Snapshot), [`Runtime.Restore`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Runtime.Restore), [`Message`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Message) | [Store a response](/runtime#store-and-restore-a-page) with its state as JSON and bring it back |
+| [`ReadMessage`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#ReadMessage), [`WriteMessage`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#WriteMessage) | Exchange messages in [lang-core's marker format](/runtime#marker-format) |
 | [`Merge`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Merge) | Apply an [edit-mode](/editing) patch |
 | [`Check`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Check), [`Policy`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Policy), [`FormatProblems`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#FormatProblems) | [Validate a program](/checking) against a library and a policy, with problems phrased for the model |
 | [`Library.SystemPrompt`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#Library.SystemPrompt), [`PromptOptions`](https://pkg.go.dev/github.com/Aniket-508/openui-go/openui-lang#PromptOptions) | Write the [system prompt](/system-prompt) |
@@ -28,10 +29,10 @@ import openuilang "github.com/Aniket-508/openui-go/openui-lang"
 
 | Method | Does |
 | --- | --- |
-| `SetProgram(p, streaming)` | Shows a program, while streaming or after an edit |
-| `EndStream()` | Ends the stream; queries run from now on |
+| `SetProgram(p, streaming)` | `true` defers queries; `false` starts them immediately and returns their effects |
+| `EndStream()` | Starts queries after `SetProgram(s.End(), true)`; not needed for a batch parse |
 | `Tree()` | Returns the evaluated tree to draw, and its problems |
-| `Act(label, form, plan)` | Runs a control's action |
+| `Act(label, form, plan)` | Runs a control's action; [filter event state](/runtime#events) before forwarding it |
 | `Actions(plan)` | Lists what a plan does, without running it |
 | `Validate(form)`, `FieldError(form, name)` | Checks a form's rules and reads a field's error |
 | `SetState(name, v)`, `SetField(form, component, name, v)` | Writes a bound input's variable, or an unbound input's field |

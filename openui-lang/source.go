@@ -130,10 +130,20 @@ func stripFences(input string) string {
 	if !strings.Contains(input, "```") {
 		return input
 	}
+	code, _ := fencedSource(input, len(input))
+	return code
+}
+
+// fencedSource selects the code from input, which contains a ```, and
+// reports whether its last line was selected. A stream knows there are
+// no more fences past fenceEnd.
+func fencedSource(input string, fenceEnd int) (string, bool) {
 	var blocks, outside, body []string
-	inBody, script := false, false
+	inBody, script, lastLine := false, false, false
 	var scan codeScan
+	offset := 0
 	for line := range strings.SplitSeq(input, "\n") {
+		offset += len(line) + 1
 		tag, rest, fence := "", "", false
 		if !scan.open {
 			tag, rest, fence = fenceLine(line)
@@ -142,6 +152,7 @@ func stripFences(input string) string {
 			if script {
 				continue
 			}
+			lastLine = offset > len(input)
 			if inBody {
 				body = append(body, line)
 			} else {
@@ -171,22 +182,28 @@ func stripFences(input string) string {
 		body = body[:0]
 		if code, ok := openerCode(tag, rest); ok {
 			body = append(body, code)
+			lastLine = offset > len(input)
+		} else if !script && len(blocks) == 0 && offset >= fenceEnd && offset < len(input) &&
+			startsProgram(input[offset:]) {
+			// The usual streaming case: one open block holding the whole
+			// program. Don't split and rejoin all its lines on every push.
+			return input[offset:], true
 		}
 	}
 	if inBody && !script {
 		blocks = append(blocks, strings.Join(body, "\n")) // unterminated (streaming)
 	}
 	if slices.ContainsFunc(blocks, startsProgram) {
-		return strings.Join(blocks, "\n")
+		return strings.Join(blocks, "\n"), lastLine && inBody && !script
 	}
 	// No block starts a program: a stray closing fence, or helper blocks
 	// after an unfenced program.
 	unfenced := slices.ContainsFunc(outside, startsStatement)
 	blank := !slices.ContainsFunc(blocks, func(b string) bool { return jsTrim(b) != "" })
 	if unfenced || blank {
-		return strings.Join(outside, "\n")
+		return strings.Join(outside, "\n"), lastLine && !inBody
 	}
-	return strings.Join(blocks, "\n")
+	return strings.Join(blocks, "\n"), lastLine && inBody && !script
 }
 
 // stripComments removes // and # comments, and the whitespace before them,

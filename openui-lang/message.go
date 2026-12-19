@@ -14,16 +14,18 @@ const MessagePrefix = "]]>openui:"
 // contentMarker is the marker a regenerated response may write mid-line.
 const contentMarker = MessagePrefix + "content"
 
-// Message is a stored response split into its parts (prompt.md §7). The
-// model never writes or sees the marker lines; hosts store them around the
-// program so it can be read back with its context.
+// Message is a stored response split into its parts (prompt.md §7).
+// For lossless storage of arbitrary UTF-8 content and JSON context,
+// marshal and unmarshal Message directly with encoding/json. This keeps
+// marker text as data and string contexts as strings. Use [ReadMessage]
+// and [WriteMessage] only for lang-core's marker format.
 type Message struct {
 	// Content is the last content section's body, or the whole text when
 	// there is no content marker.
 	Content string `json:"content"`
-	// Context is the context section's body: its JSON when it parses, else
-	// its text as a [String]. It is nil when there is none, or when the body
-	// is the JSON null.
+	// Context is host data such as the state from [Runtime.Snapshot].
+	// [ReadMessage] parses a context section as JSON if possible, otherwise
+	// as a [String]. No context and JSON null both give nil.
 	Context Value `json:"context"`
 	// Attributes holds the content marker's attributes as [String] values,
 	// such as library=support@1.2.0. ReadMessage always sets it.
@@ -68,6 +70,10 @@ type section struct {
 // ReadMessage splits a stored message as lang-core's parseMessage does
 // (prompt.md §7.3): the last content section wins, and a context section
 // or end line before it belongs to an earlier attempt.
+//
+// Markers are not escaped. A content marker can start a retry even
+// mid-line, including inside a JSON string. For arbitrary text, decode a
+// [Message] with encoding/json instead.
 //
 // With streaming set, raw is a stream still arriving: a last line that may
 // still grow into a marker is held back, so it never shows as content.
@@ -314,6 +320,11 @@ func escapeAt(s string, i int) ([]byte, bool) {
 // does: the content marker with the attributes as a query string, the
 // context as its text when it is a [String] and as JSON otherwise, and an
 // end line when m.End is set.
+//
+// This is not a lossless encoding: marker text in content or context can
+// change where [ReadMessage] splits sections, and a [String] context like
+// "null" reads back as JSON null. For storage, marshal the [Message]
+// directly with encoding/json instead.
 func WriteMessage(m Message) string {
 	var b strings.Builder
 	b.Grow(len(contentMarker) + len(m.Content) + 64)

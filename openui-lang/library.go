@@ -181,11 +181,14 @@ func newLibrary(spec Value) (*Library, error) {
 			}
 			params, _ := field(def, "params")
 			returns, _ := field(def, "returns")
+			// Literals and evaluated args use the same expanded schema. Don't
+			// expand recursive refs a second time when naming the params.
+			params = inlineRefs(params, data)
 			lib.calls[name] = &callDef{
 				kind:         group.kind,
-				params:       compileParams(params, data),
+				params:       compileParams(params, nil),
 				paramsSchema: params,
-				returns:      returns,
+				returns:      inlineRefs(returns, data),
 			}
 		}
 	}
@@ -265,9 +268,7 @@ func compileParams(def Value, data map[string]Value) []param {
 	reqs, _ := required.(List)
 	params := make([]param, 0, properties.Len())
 	for name, schema := range properties.All() {
-		if len(data) > 0 {
-			schema = inlineRefs(schema, data, nil)
-		}
+		schema = inlineRefs(schema, data)
 		p := param{name: name, required: hasString(reqs, name), schema: schema}
 		p.def, p.hasDefault = defaultOf(schema)
 		params = append(params, p)
@@ -276,40 +277,68 @@ func compileParams(def Value, data map[string]Value) []param {
 }
 
 // inlineRefs replaces {"$ref": "#/$defs/Shape", …} with that shape's body
-// plus the keys beside the $ref, so action slots and named prop types
-// validate as inline schemas. A shape that refers to itself (a tree) stays a
-// $ref inside its own body, so inlining ends.
-func inlineRefs(v Value, data map[string]Value, inlining []string) Value {
+// plus the keys beside the $ref, so named data shapes validate as inline
+// schemas. A recursive shape stays a $ref inside its own body.
+func inlineRefs(v Value, data map[string]Value) Value {
+	if len(data) == 0 {
+		return v
+	}
+	out, _ := expandRefs(v, data, nil)
+	return out
+}
+
+// expandRefs reports whether it replaced any refs. Unchanged parts of the
+// schema can be shared with the library's immutable spec.
+func expandRefs(v Value, data map[string]Value, inlining []string) (Value, bool) {
 	switch v := v.(type) {
 	case List:
-		out := make(List, len(v))
+		var out List
 		for i, item := range v {
-			out[i] = inlineRefs(item, data, inlining)
+			if next, changed := expandRefs(item, data, inlining); changed {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = next
+			}
 		}
-		return out
+		if out != nil {
+			return out, true
+		}
 	case *Map:
 		ref, _ := v.Get("$ref")
 		if r, ok := ref.(String); ok {
 			body, known := data[string(r)]
 			if !known || slices.Contains(inlining, string(r)) {
-				return v
+				return v, false
 			}
-			out := spread(inlineRefs(body, data, append(inlining[:len(inlining):len(inlining)], string(r))))
+			inlining = append(inlining, string(r))
+			body, _ = expandRefs(body, data, inlining)
+			if _, ok := body.(*Map); ok && v.Len() == 1 {
+				return body, true
+			}
+			out := spread(body)
 			for k, item := range v.All() {
 				if k != "$ref" {
-					out.Set(k, item)
+					next, _ := expandRefs(item, data, inlining)
+					out.Set(k, next)
 				}
 			}
-			return out
+			return out, true
 		}
-		out := NewMap(v.Len())
+		var out *Map
 		for k, item := range v.All() {
-			out.Set(k, inlineRefs(item, data, inlining))
+			if next, changed := expandRefs(item, data, inlining); changed {
+				if out == nil {
+					out = v.Clone()
+				}
+				out.Set(k, next)
+			}
 		}
-		return out
-	default:
-		return v
+		if out != nil {
+			return out, true
+		}
 	}
+	return v, false
 }
 
 // spread is {...v}: an object's own entries, a list's by index, else none.

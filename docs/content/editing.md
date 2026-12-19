@@ -56,7 +56,7 @@ func edit(lib *openuilang.Library, page *openuilang.Runtime, current, patch stri
 }
 ```
 
-The state the user wrote stays: declared defaults only fill `$variables` that are unset, and deleting a declaration never deletes its value from the store. Queries whose tool or args changed run again; the rest keep their results.
+The state the user wrote stays: declared defaults can update untouched `$variables`, and deleting a declaration never deletes its value from the store. `SetProgram(..., false)` starts changed queries immediately; handle its effects without calling `EndStream()`. Queries with the same tool and args keep their results.
 
 Say the user clicked **Add** twice on the [counter](/quickstart), and the model sends `label = Text("Guests: " + $count)`. The page shows `Guests: 2`.
 

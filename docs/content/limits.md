@@ -29,7 +29,7 @@ Each call evaluates within one budget, shared by everything it evaluates:
 - each `Runtime` call that changes the page or runs an action;
 - each `Runtime.Tree`.
 
-An expression node is a step. A built-in costs a step per element of its list, and `@Sort` n log n more. A value handed out as stored, such as a `$name`'s or a query's, costs a step per value in it. Text costs a step per 64 bytes.
+An expression node is a step. A built-in costs a step per element of its list, and `@Sort` n log n more. A value handed out as stored, such as a `$name`'s or a query's, costs a step per value in it. Action plans count their steps and captured values. Text costs a step per 64 bytes.
 
 A call that ran out reports it. For a `Runtime`, `Problems` reports it as `too-large` until the next `SetProgram`.
 

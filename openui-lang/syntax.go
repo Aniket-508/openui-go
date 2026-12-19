@@ -1,6 +1,9 @@
 package openuilang
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // rawStatement is a statement as split from the tokens: `name = …`
 // (spec §1.4).
@@ -140,9 +143,8 @@ const (
 // (spec §1.5). It never fails: an unexpected token reads as null, and a
 // missing closing token is assumed.
 func parseExpression(toks []token) node {
-	p := exprParser{toks: toks, level: 1}
-	n, _ := p.expr(0)
-	return n
+	var p exprParser
+	return p.parse(toks)
 }
 
 type exprParser struct {
@@ -151,6 +153,18 @@ type exprParser struct {
 	// level is the tree level of the node the next expr call parses, the
 	// root being 1.
 	level int
+	// A stream can ask for the byte offset of the first read of a
+	// particular state name, not a string, key or assignment target.
+	findState string
+	firstRead int
+	// refs retains the last long list of plain references across pushes.
+	refs *[]node
+}
+
+func (p *exprParser) parse(toks []token) node {
+	p.toks, p.level, p.firstRead = toks, 1, -1
+	n, _ := p.expr(0)
+	return n
 }
 
 // tok returns the token ahead of the current one, tokEOF past the end.
@@ -270,6 +284,9 @@ func (p *exprParser) prefix() (node, int) {
 		return p.object()
 	case tokState:
 		if p.cur() != tokEquals {
+			if p.firstRead < 0 && t.text == p.findState {
+				p.firstRead = t.start
+			}
 			return stateNode{t.text}, 1
 		}
 		p.pos++
@@ -354,6 +371,11 @@ func (p *exprParser) call(name string, fn bool) (node, int) {
 func (p *exprParser) items(closing tokKind) ([]node, int) {
 	var items []node
 	h := 0
+	if closing == tokRBrack && p.refs != nil && p.level < maxExprDepth {
+		if refs := p.referenceList(); refs != nil {
+			return refs, 1
+		}
+	}
 	for p.cur() != closing && p.cur() != tokEOF {
 		x, xh := p.expr(0)
 		items = append(items, x)
@@ -362,6 +384,41 @@ func (p *exprParser) items(closing tokKind) ([]node, int) {
 	}
 	p.eat(closing)
 	return items, h
+}
+
+// referenceList recognizes [a, b, ...] as it arrives. A comma or ] after
+// each name rules out calls and operators. Otherwise leave the cursor alone
+// for the full parser. Names own their bytes so reusing them cannot pin
+// successive copies of the unfinished statement.
+func (p *exprParser) referenceList() []node {
+	i := p.pos
+	for i+1 < len(p.toks) && (p.toks[i].kind == tokIdent || p.toks[i].kind == tokType) {
+		if p.toks[i+1].kind != tokComma {
+			i++
+			break
+		}
+		i += 2
+	}
+	n := (i - p.pos + 1) / 2
+	if n < shareListAt || i >= len(p.toks) || p.toks[i].kind != tokRBrack {
+		return nil
+	}
+	refs := *p.refs
+	j := 0
+	for j < min(n, len(refs)) && refs[j].(refNode).name == p.toks[p.pos+2*j].text {
+		j++
+	}
+	if j < len(refs) {
+		next := make([]node, j, n)
+		copy(next, refs)
+		refs = next
+	}
+	for ; j < n; j++ {
+		refs = append(refs, refNode{strings.Clone(p.toks[p.pos+2*j].text)})
+	}
+	p.pos = i + 1
+	*p.refs = refs
+	return slices.Clip(refs)
 }
 
 func (p *exprParser) object() (node, int) {

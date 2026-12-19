@@ -6,17 +6,20 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 1"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   lint:
     name: Lint
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -37,6 +40,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +73,13 @@ jobs:
       - name: Compare with the official runtime
         working-directory: difftest
         run: go test -count=1 ./...
+      - name: Fuzz against lang-core
+        working-directory: difftest
+        env:
+          FUZZ_TIME: ${{ github.event_name == 'schedule' && '10m' || '20s' }}
+        run: go test -run '^$' -fuzz '^FuzzDifferential$' -fuzztime "$FUZZ_TIME" -timeout 15m
       - name: Fuzz (short)
+        if: github.event_name != 'schedule'
         run: |
           for target in $(go test -list '^Fuzz' ./openui-lang | grep '^Fuzz'); do
             go test -run '^$' -fuzz "^${target}\$" -fuzztime 20s ./openui-lang
@@ -77,6 +87,7 @@ jobs:
 
   consumer:
     name: Independent consumer
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -100,6 +111,7 @@ jobs:
 
   docs:
     name: Docs
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     defaults:
       run:

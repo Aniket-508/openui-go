@@ -42,7 +42,7 @@ A bug report is most useful as a short program plus what lang-core does with it.
 
 ## Fuzzing
 
-Every parser entry point has a fuzz target, and `difftest` fuzzes the whole pipeline against lang-core:
+Every parser entry point has a fuzz target, and `difftest` fuzzes the whole pipeline against lang-core. CI runs each for 20 seconds on pushes and pull requests, with a longer 10-minute differential run every week:
 
 ```sh
 go test -run '^$' -fuzz '^FuzzParseExpression$' -fuzztime 1m ./openui-lang

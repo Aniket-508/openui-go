@@ -158,6 +158,66 @@ func TestNewLibraryNamedTypes(t *testing.T) {
 	}
 }
 
+// A named params object and refs inside individual params must enforce the
+// same constraints on literals and on values that arrive at runtime.
+func TestLibraryCallDataRefs(t *testing.T) {
+	lib, err := ParseLibrary([]byte(`{
+		"properties": {"View": {}},
+		"$defs": {
+			"View": {"type": "object", "properties": {"label": {}, "action": {}}},
+			"Label": {"type": "string"},
+			"Args": {"type": "object", "properties": {"text": {"$ref": "#/$defs/Label"}}, "required": ["text"]}
+		},
+		"functions": {"Echo": {"params": {"$ref": "#/$defs/Args"}, "returns": {"$ref": "#/$defs/Label"}}},
+		"actions": {"Send": {"params": {
+			"type": "object", "properties": {"text": {"$ref": "#/$defs/Label"}}, "required": ["text"]
+		}}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	literal := Parse(`root = View(@Echo(42), @Send(42))`, lib)
+	if len(literal.Errors) != 2 {
+		t.Fatalf("literal problems = %+v", literal.Errors)
+	}
+	for _, pr := range literal.Errors {
+		if pr.Code != "type-mismatch" || pr.Path != "/text" {
+			t.Errorf("literal problem = %+v", pr)
+		}
+	}
+
+	p := Parse("$input = 42\nroot = View(@Echo($input), @Send($input))", lib)
+	if len(p.Errors) != 0 {
+		t.Fatal(p.Errors)
+	}
+	rt := NewRuntime(lib)
+	rt.Functions = map[string]Function{
+		"Echo": func(args *Map) (Value, error) {
+			if got := mapValue(args, "text"); got != String("ok") {
+				t.Errorf("host received %v, want only the valid text", got)
+			}
+			return Number(42), nil
+		},
+	}
+	rt.SetProgram(p, false)
+	tree, problems := rt.Tree()
+	if len(problems) != 2 || tree == nil || tree.Prop("label") != nil || tree.Prop("action").(*Plan).Len() != 0 {
+		t.Fatalf("invalid input: tree = %+v, problems = %+v", tree, problems)
+	}
+	for _, pr := range problems {
+		if pr.Code != "runtime-error" || !strings.Contains(pr.Message, `"/text"`) {
+			t.Errorf("runtime problem = %+v", pr)
+		}
+	}
+
+	rt.SetState("$input", String("ok"))
+	tree, problems = rt.Tree()
+	if len(problems) != 1 || !strings.Contains(problems[0].Message, `"/returns"`) ||
+		tree == nil || tree.Prop("label") != nil || tree.Prop("action").(*Plan).Len() != 1 {
+		t.Errorf("invalid return: tree = %+v, problems = %+v", tree, problems)
+	}
+}
+
 func TestNewLibraryWithoutProperties(t *testing.T) {
 	lib, err := NewLibrary(jsonValue(t, `{
 		"$defs": {

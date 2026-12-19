@@ -88,6 +88,82 @@ func TestBuiltinsChargeTheirLists(t *testing.T) {
 	}
 }
 
+func TestFilterCostDoesNotOverflow(t *testing.T) {
+	// Each arg fits, but the comparisons alone cost 2^32 steps.
+	items := make(List, 1<<16)
+	p := mount(t, `root = Stack([Text("" + @Count(@Filter($items, "x", "==", $value)))])`)
+	p.rt.SetState("$items", items)
+	p.rt.SetState("$value", items[:len(items)-1])
+	_, problems := p.rt.Tree()
+	if n := countTooLarge(problems); n != 1 {
+		t.Errorf("too-large reported %d times, want once: %+v", n, problems)
+	}
+}
+
+// Each query reads the preceding one's cached plan twice. Count each copy,
+// including the data the step carries, even when the data itself is shared.
+func TestCachedActionPlansAreBounded(t *testing.T) {
+	tests := []struct {
+		name, first string
+		doublings   int
+	}{
+		{"steps", `@Set($ran, true)`, 20},
+		{"context", `@ToAssistant("send", $data)`, 10},
+		{"params", `@CopyToClipboard($text)`, 10},
+		{"substitution", `@Each([$data], x, @Set($saved, x))[0]`, 10},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var b strings.Builder
+			fmt.Fprintf(&b, `root = Stack([Button("Run", Action([@Set($ran, true), q%d]))])
+$ran = false
+q0 = Query("t", {}, %s)
+`, tt.doublings, tt.first)
+			for i := 1; i <= tt.doublings; i++ {
+				fmt.Fprintf(&b, "q%d = Query(\"t\", {}, Action([q%d, q%d]))\n", i, i-1, i-1)
+			}
+			p := mount(t, b.String())
+			p.rt.SetState("$data", make(List, 1024))
+			p.rt.SetState("$text", String(strings.Repeat("x", 64<<10)))
+			// A failed default must not be cached as an empty plan:
+			// otherwise the second draw could run the prefix.
+			for range 2 {
+				checkActionTooLarge(t, p.rt)
+			}
+		})
+	}
+}
+
+// The nested lists copy the same steps again and again, without reading
+// any stored plans. Flattening alone must spend from the budget.
+func TestActionListChargesCopies(t *testing.T) {
+	src := `root = Stack([Button("Run", ` + strings.Repeat(`Action([@Set($ran, true), `, 24) +
+		`Action(@Each($items, x, @Set($ran, true)))` + strings.Repeat("])", 24) + `)])` + "\n$ran = false"
+	p := mount(t, src)
+	p.rt.SetState("$items", make(List, 40000))
+	checkActionTooLarge(t, p.rt)
+}
+
+func checkActionTooLarge(t *testing.T, rt *Runtime) {
+	t.Helper()
+	var root *Element
+	var problems []Problem
+	if n := allocated(func() { root, problems = rt.Tree() }); n > maxAlloc {
+		t.Errorf("Tree allocated %d MB", n>>20)
+	}
+	if n := countTooLarge(problems); n != 1 {
+		t.Fatalf("too-large reported %d times, want once: %+v", n, problems)
+	}
+	button := root.Prop("children").(List)[0].(*Element)
+	plan, _ := button.Prop("action").(*Plan)
+	if plan == nil || plan.Len() != 0 {
+		t.Fatalf("action = %T with %d steps, want an empty plan", button.Prop("action"), plan.Len())
+	}
+	if fx := rt.Act("Run", "", plan); len(fx) != 0 || rt.Field("", "$ran") != Bool(false) {
+		t.Error("a cut-off action ran")
+	}
+}
+
 func TestJoinedTextIsBounded(t *testing.T) {
 	lib := loadFixtureLibrary(t)
 	var b strings.Builder

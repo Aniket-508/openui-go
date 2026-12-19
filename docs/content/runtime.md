@@ -9,6 +9,8 @@ A `Runtime` runs one rendered response. It holds the state store, runs button ac
 
 ## Carry out effects
 
+For a [streamed reply](/streaming), pass `true` to `SetProgram` through the final `serve(page, page.SetProgram(s.End(), true))`, then call `serve(page, page.EndStream())` to start queries. For a complete program or an edit, `serve(page, page.SetProgram(p, false))` starts queries immediately. Don't wait for `EndStream()` in that case: it won't return those fetches again.
+
 ```go
 // serve carries out what the runtime asks for. The runtime never calls a
 // tool, opens a URL or talks to the model itself.
@@ -21,8 +23,9 @@ func serve(page *openuilang.Runtime, effects []openuilang.Effect) {
 				result, err := callTool(e.Tool, e.Args, e.Mutation)
 				next = append(next, page.Deliver(e.ID, result, err, time.Now())...)
 			case openuilang.WakeEffect: // a query refreshes at e.At
-				wakeAt(e.At) // then call page.Tick(time.Now())
+				wakeAt(e.At) // then serve(page, page.Tick(time.Now()))
 			case openuilang.EventEffect: // @ToAssistant, @OpenUrl, library actions
+				e.FormState = nil // don't forward page state by default
 				send(e.Event)
 			case openuilang.RedrawEffect:
 				redraw() // page.Tree() changed
@@ -39,7 +42,7 @@ func serve(page *openuilang.Runtime, effects []openuilang.Effect) {
 | --- | --- | --- |
 | `FetchEffect` | A `Query` whose args changed, `@Run`, `Refresh`, `Tick` | Calls `Tool` with `Args`, then `Deliver(ID, …)` |
 | `WakeEffect` | A query with a refresh interval | Calls `Tick` at `At`. A later one replaces an earlier one |
-| `EventEffect` | `@ToAssistant`, `@OpenUrl`, a library action, a default action | Sends the `Event` where it belongs |
+| `EventEffect` | `@ToAssistant`, `@OpenUrl`, a library action, a default action | [Filters the event](/runtime#events) and sends it where it belongs |
 | `RedrawEffect` | Anything that changed what the page shows | Draws `Tree()` again |
 
 ## Tools
@@ -69,7 +72,7 @@ type answer struct {
 }
 
 // fetch calls the tool on its own goroutine. The UI goroutine reads answers
-// and calls page.Deliver(a.id, a.result, a.err, time.Now()).
+// and calls serve(page, page.Deliver(a.id, a.result, a.err, time.Now())).
 func fetch(e openuilang.FetchEffect, answers chan<- answer) {
 	go func() {
 		result, err := callTool(e.Tool, e.Args, e.Mutation)
@@ -84,7 +87,11 @@ A `@Run` of a mutation holds the rest of its action until `Deliver` answers. A f
 
 ## Events
 
-`EventEffect` carries an `Event`. Its `Type` is `continue_conversation` for `@ToAssistant` and default actions, `open_url` for `@OpenUrl`, or the name of a library action. It marshals to the wire shape of spec §6.3:
+**A form name is not a privacy boundary.** `Event.FormState` contains only the named form when the store has a field map under that name. Otherwise it contains the **whole state store**, including other forms and `$variables`. This happens outside a form, before a named form's first `SetField`, and for forms with only bound inputs: `SetState` writes variables, not a form entry.
+
+Before sending an event to a model or another service, select only the fields and parameters that recipient may see. The event is a copy, so you can clear `FormState` as in `serve` above without changing the page.
+
+`EventEffect` carries an `Event`. Its `Type` is `continue_conversation` for `@ToAssistant` and default actions, `open_url` for `@OpenUrl`, or the name of a library action. Here's the wire shape (spec §6.3) after writing an unbound field in `signup`, before filtering:
 
 ```json
 {
@@ -100,7 +107,7 @@ A `@Run` of a mutation holds the rest of its action until `Deliver` answers. A f
 }
 ```
 
-`Params` holds `@ToAssistant`'s context, `@OpenUrl`'s `url`, or a library action's arguments by param name. Inside a form, `FormState` holds that form's fields; outside one, the whole state store. The event is yours: it shares nothing with the runtime.
+`Params` holds `@ToAssistant`'s context, `@OpenUrl`'s `url`, or a library action's arguments by param name.
 
 ## Inputs
 
@@ -166,28 +173,41 @@ A function without an implementation evaluates to null, as in lang-core.
 
 ## Store and restore a page
 
-`Snapshot` returns what to keep with a stored page: the state the user or an action wrote, not the declared defaults, and the query results read so far. `WriteMessage` and `ReadMessage` write and read the stored message format of prompt.md §7, with the program between marker lines:
+For arbitrary UTF-8 model output and JSON state, store the `Message` itself with Go's `encoding/json`. It keeps marker text inside strings and preserves a string context like `openuilang.String("null")` as a string. Don't pass the JSON through `ReadMessage` or `WriteMessage`.
+
+`Snapshot` returns the state the user or an action wrote, not the declared defaults, and the query results read so far. This host keeps just the state in `Context`. It writes one finished response per record, using `io.Writer` and `io.Reader` so the same code works with a file or a buffer:
 
 ```go
-// store keeps a finished response with what the user changed.
-func store(page *openuilang.Runtime, lib *openuilang.Library, source string) string {
+func store(w io.Writer, page *openuilang.Runtime, source string) error {
 	state, _ := page.Snapshot()
-	attrs := openuilang.NewMap(1)
-	attrs.Set("library", openuilang.String(lib.ID()+"@"+lib.Version()))
-	return openuilang.WriteMessage(openuilang.Message{Content: source, Context: state, Attributes: attrs, End: true})
+	return json.NewEncoder(w).Encode(openuilang.Message{
+		Content: source, Context: state, End: true,
+	})
 }
 
-// load shows a stored response again, with the user's changes.
-func load(lib *openuilang.Library, raw string) *openuilang.Runtime {
-	m := openuilang.ReadMessage(raw, false)
+// Use the same library that parsed the original response.
+func load(r io.Reader, lib *openuilang.Library) (*openuilang.Runtime, error) {
+	var m openuilang.Message
+	if err := json.NewDecoder(r).Decode(&m); err != nil {
+		return nil, err
+	}
+	state, ok := m.Context.(*openuilang.Map)
+	if !m.End || !ok {
+		return nil, errors.New("expected a finished response with a state object")
+	}
 	page := openuilang.NewRuntime(lib)
-	page.SetProgram(openuilang.Parse(m.Content, lib), true)
-	state, _ := m.Context.(*openuilang.Map)
-	page.Restore(state, nil)
+	serve(page, page.SetProgram(openuilang.Parse(m.Content, lib), true))
+	serve(page, page.Restore(state, nil))
 	serve(page, page.EndStream())
-	return page
+	return page, nil
 }
 ```
+
+`load` uses streaming mode deliberately: no query should start with the declared defaults before `Restore` puts the user's values back. To show the last query results while waiting for new ones, keep the `reads` from `Snapshot` too and pass them to `Restore`.
+
+## Marker format
+
+Use `WriteMessage` and `ReadMessage` to interoperate with lang-core (prompt.md §7). In that format, a message looks like this:
 
 ```text
 ]]>openui:content?library=demo%401.0.0
@@ -200,4 +220,6 @@ add = Button("Add", @Set($count, $count + 1))
 ]]>openui:end
 ```
 
-The context section is yours to define; this stores the state there. `load` sets the program as streaming so no query runs before `Restore` puts the state back. To show the last results until the queries answer, keep the `reads` from `Snapshot` too and pass them to `Restore`. `ReadMessage` with `streaming` set reads a message still arriving, and holds back a last line that may grow into a marker.
+`ReadMessage(raw, true)` holds back a last line that may grow into a marker. Use `ReadMessage(raw, false)` for a complete message.
+
+**This format can't round-trip arbitrary input.** It doesn't escape marker lines in content or text context. A retry marker such as `]]>openui:content?x=1` can start a new section even mid-line, including inside a JSON state string. The last content section wins. A top-level string context is written as raw text and read as JSON if possible, so `openuilang.String("123")` becomes a number and `openuilang.String("null")` becomes `nil`. Use the JSON storage path above when those values must survive unchanged.

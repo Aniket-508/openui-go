@@ -21,7 +21,9 @@
 //     runs button actions, and reports what the host must do as Effects.
 //   - [Merge] applies an edit-mode patch to a program.
 //   - [Library.SystemPrompt] writes the system prompt.
-//   - [ReadMessage] and [WriteMessage] read and write stored responses.
+//   - [Message] stores a response with its context. Use encoding/json for
+//     arbitrary UTF-8 text and JSON state; [ReadMessage] and [WriteMessage]
+//     implement lang-core's unescaped marker format.
 //
 // The import path ends in openui-lang, like the Rust crate; a Go name can't
 // hold a hyphen, so the package is openuilang:
@@ -48,8 +50,14 @@
 //		handle(rt.SetProgram(s.Push(chunk), true))
 //		tree, problems := rt.Tree() // render tree
 //	}
-//	handle(rt.SetProgram(s.End(), false))
+//	handle(rt.SetProgram(s.End(), true))
 //	handle(rt.EndStream())
+//
+// [Stream.End] finishes parsing. [Runtime.EndStream] starts queries. For
+// a complete program or an edit, use handle(rt.SetProgram(p, false))
+// instead: [Runtime.SetProgram] starts queries immediately and returns
+// their effects. An extra EndStream is unnecessary and won't replay them.
+// Keep action buttons disabled while streaming.
 //
 // When the user clicks a button, pass the [Plan] its action prop holds to
 // [Runtime.Act] and carry out the effects it returns, such as running a
@@ -57,6 +65,11 @@
 // calls [Runtime.Validate] first and acts only when no field fails; which
 // buttons submit is the renderer's choice. [Runtime.Actions] tells what a
 // plan does without running it.
+//
+// Filter [Event]s before forwarding them. FormState holds just the named
+// form if it has a field map in the store, otherwise the whole store.
+// This includes named forms with only bound inputs: [Runtime.SetState]
+// writes a variable, not a form entry.
 //
 // # Untrusted input
 //
@@ -75,8 +88,8 @@
 //     does. An expression node is a step; a built-in costs a
 //     step per element of its list, and @Sort n log n more; a value handed
 //     out as stored, such as a $name's or a query's, costs a step per value
-//     in it, a list held twice counted twice; text costs a step per 64
-//     bytes.
+//     in it, a list held twice counted twice. Plans count their steps and
+//     captured values; text costs a step per 64 bytes.
 //   - Text built by + is at most 1 MiB; a list joined as text is cut off
 //     past it.
 //   - [ParseJSON] rejects JSON nested deeper than 256 levels.

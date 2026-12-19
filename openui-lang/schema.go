@@ -64,7 +64,7 @@ type (
 	// notAllowed is a call a checking profile forbids; hint says what it
 	// allows.
 	notAllowed  struct{ hint string }
-	unknownTool struct{ tools []string }
+	unknownTool struct{ hint string }
 	tooDeep     struct{}
 	tooLarge    struct{}
 )
@@ -192,7 +192,7 @@ func (r *report) describe(component, path string, is issue) (message, hint strin
 	case notAllowed:
 		return component + " is not allowed here", is.hint
 	case unknownTool:
-		return `Unknown data tool "` + component + `"`, "Tools: " + strings.Join(is.tools, ", ")
+		return `Unknown data tool "` + component + `"`, is.hint
 	case tooDeep:
 		return "Nested too deeply; the rest of it is left out",
 			"Name parts as their own statements and keep nesting shallow"

@@ -8,8 +8,8 @@ import (
 // Stream parses a program arriving a chunk at a time (spec §4), as a model
 // streams it: every chunk gives a program to render. Completed statements
 // are parsed and materialized once and kept; only the pending tail is
-// parsed again, closed as needed, so a long stream costs about what parsing
-// its text once does. At the end of the stream the program is the one
+// parsed again, closed as needed. Each push still assembles a snapshot of
+// the page. At the end of the stream the program is the one
 // [Parse] gives for the whole text.
 //
 // This follows lang-core's createStreamParser, except where the spec says
@@ -23,16 +23,13 @@ type Stream struct {
 	// ended reports that End was called: the next chunk starts a new stream
 	// (spec §4, rule 7).
 	ended bool
-	// fenced reports a ``` fence in the text, found by searching it up to
-	// checked. A fence can change what came before it, so the whole text is
-	// then prepared again on every chunk, as cleaned.
-	fenced  bool
-	checked int
-	cleaned string
-	// Without a fence, each line is prepared once it is complete: clean
-	// holds the prepared text, its complete lines first. They cover lines
-	// bytes of buf and cleanLines bytes of clean, and quote is the string
-	// open at their end.
+	// fence is the end of the last ``` in buf up to checked, or zero.
+	// source is the text selected by the fences before stripping comments.
+	fence, checked int
+	source         string
+	// Each line is prepared once it is complete: clean holds the prepared
+	// text, its complete lines first. They cover lines bytes of source and
+	// cleanLines bytes of clean, and quote is the string open at their end.
 	clean             []byte
 	lines, cleanLines int
 	quote             byte
@@ -45,6 +42,51 @@ type Stream struct {
 	// for programs that needed closing, which check less (spec §8.2), and
 	// one for programs that did not.
 	memos [2]*memoCache
+	work  streamWork
+}
+
+// For small lists, allocating directly is cheaper than comparing snapshots.
+const shareListAt = 16
+
+// streamWork is private to a stream. Only immutable, capacity-limited
+// snapshots, never these scratch buffers, escape to a Program.
+type streamWork struct {
+	tokens              []token
+	refs                []node
+	reached             []bool
+	children            List
+	unresolved, orphans nameBuffer
+}
+
+// nameBuffer collects names in traversal order. When a page starts with
+// forward references the unresolved names usually shrink by a prefix;
+// orphans often grow by appending. Both can share the previous snapshot.
+type nameBuffer struct {
+	buf, last []string
+}
+
+func (b *nameBuffer) publish(names []string) []string {
+	if len(names) == 0 {
+		b.last = nil
+		return nil
+	}
+	switch {
+	case len(names) <= len(b.last) && slices.Equal(names, b.last[len(b.last)-len(names):]):
+		b.last = b.last[len(b.last)-len(names):]
+	case len(names) > len(b.last) && slices.Equal(names[:len(b.last)], b.last):
+		b.last = append(b.last, names[len(b.last):]...)
+	default:
+		b.last = slices.Clone(names)
+	}
+	clear(names)
+	b.buf = names[:0]
+	return slices.Clip(b.last)
+}
+
+func (s *Stream) tokenize(text string) []token {
+	clear(s.work.tokens)
+	s.work.tokens = appendTokens(s.work.tokens[:0], text)
+	return s.work.tokens
 }
 
 // NewStream returns a stream parsing against lib. A nil lib knows only the
@@ -82,28 +124,29 @@ func (s *Stream) Reset() {
 func (s *Stream) Text() string { return s.buf.String() }
 
 // rest prepares the text pushed so far (spec §1.2) and returns it from
-// doneTo. Statement boundaries are found in prepared text, never in raw
-// markdown.
-func (s *Stream) rest() string {
-	text := s.buf.String()
-	if !s.fenced && strings.Contains(text[max(s.checked-2, 0):], "```") {
-		s.fenced = true
-		s.cleaned = string(s.clean[:s.doneTo])
-		s.clean = nil
+// doneTo, reporting whether the end of the chunk survived preparation.
+// Statement boundaries are found in prepared text, never in raw markdown.
+func (s *Stream) rest() (string, bool) {
+	text, atEnd := s.buf.String(), true
+	from := max(s.checked-2, 0) // a fence may straddle two chunks
+	if i := strings.LastIndex(text[from:], "```"); i >= 0 {
+		s.fence = from + i + 3
 	}
 	s.checked = len(text)
-	if s.fenced {
-		next := prepare(text)
-		if !strings.HasPrefix(next, s.cleaned[:s.doneTo]) {
-			// The completed part moved, as when an opening fence arrives:
-			// parse again from the start (spec §4, rule 4).
+	if s.fence != 0 {
+		start := skipJSSpace(text, 0)
+		text, atEnd = fencedSource(jsTrimEnd(text[start:]), s.fence-start)
+		if !strings.HasPrefix(text, s.source) {
+			// A new block can replace even the lookahead that settled the
+			// last statement: a ? now continues it (spec §1.4).
+			s.lines, s.cleanLines, s.quote = 0, 0, 0
+			s.work = streamWork{}
 			s.doneTo, s.open, s.done, s.memos = 0, openings{}, stmtTable{}, [2]*memoCache{}
 		}
-		s.cleaned = next
-		return next[s.doneTo:]
 	}
-	// Without a fence, preparing is stripping comments, line by line; the
-	// whitespace around the text is trimmed with the pending statement.
+	s.source = text
+	// Strip comments line by line; the whitespace around the text is
+	// trimmed with the pending statement.
 	for {
 		nl := strings.IndexByte(text[s.lines:], '\n')
 		if nl < 0 {
@@ -114,8 +157,13 @@ func (s *Stream) rest() string {
 		s.lines += nl + 1
 		s.cleanLines = len(s.clean)
 	}
-	s.clean, _ = appendStripped(s.clean[:s.cleanLines], text[s.lines:], s.quote)
-	return string(s.clean[s.doneTo:])
+	line := text[s.lines:]
+	s.clean, _ = appendStripped(s.clean[:s.cleanLines], line, s.quote)
+	// A comment may end in the same $name as the code before it.
+	atEnd = atEnd && len(s.clean)-s.cleanLines == len(line)
+	// Tokens retain substrings. Give them only the pending tail, never a
+	// fresh copy of all the fenced blocks joined so far.
+	return string(s.clean[s.doneTo:]), atEnd
 }
 
 // scan moves the statements of rest, the prepared text from doneTo, that
@@ -128,7 +176,7 @@ func (s *Stream) scan(rest string) int {
 	if nl < 0 || jsTrim(rest[nl:]) == "" {
 		return 0
 	}
-	toks := tokenize(rest)
+	toks := s.tokenize(rest)
 	end := 0
 	for _, raw := range splitStatements(toks) {
 		if !settled(toks, raw.endTok, len(rest)) {
@@ -163,37 +211,34 @@ func settled(toks []token, i, size int) bool {
 
 // result returns the program so far; complete once the stream has ended.
 func (s *Stream) result(complete bool) *Program {
-	rest := s.rest()
+	rest, atEnd := s.rest()
 	pending := jsTrim(rest[s.scan(rest):])
 	// The pending statement closes what the whole text leaves open, as in
 	// Parse.
 	open := s.open.clone()
 	open.scan(pending)
 	closed, incomplete := open.close(pending)
+	var partial *partialRef
+	if !complete && atEnd {
+		if name := trailingState(s.buf.String()); name != "" && strings.HasSuffix(pending, name) {
+			partial = &partialRef{name: name, start: len(pending) - len(name)}
+		}
+	}
 	var list []statement
 	if pending != "" {
-		list = parseStatements(closed)
+		list = parseStatements(s.tokenize(closed), partial, &s.work.refs)
 	}
 	if len(list) == 0 && len(s.done.list) == 0 {
 		return emptyProgram(pending == "" || incomplete)
 	}
 	kept := list[:0]
-	ids := make(map[string]bool, len(list))
 	for _, st := range list {
 		// While streaming, a statement that needed closing never replaces
 		// a completed one; the end completes it (spec §4, rules 3 and 7).
 		if incomplete && !complete && s.done.has(st.id) {
 			continue
 		}
-		ids[st.id] = true
 		kept = append(kept, st)
-	}
-	var partial *partialRef
-	if !complete {
-		if name := trailingState(s.buf.String()); name != "" &&
-			strings.HasSuffix(pending, name) && !mentions(pending[:len(pending)-len(name)], name) {
-			partial = &partialRef{name: name, statements: ids}
-		}
 	}
 	return build(&s.done, kept, partial, incomplete, s.lib, s.memo(kept, incomplete), newBudget())
 }
@@ -212,6 +257,7 @@ func (s *Stream) memo(pending []statement, incomplete bool) *memoCache {
 	}
 	if s.memos[i] == nil {
 		s.memos[i] = newMemoCache()
+		s.memos[i].work = &s.work
 	}
 	return s.memos[i]
 }
@@ -226,18 +272,4 @@ func trailingState(text string) string {
 		return ""
 	}
 	return text[i-1:]
-}
-
-// mentions reports name in text not followed by a word character.
-func mentions(text, name string) bool {
-	for {
-		i := strings.Index(text, name)
-		if i < 0 {
-			return false
-		}
-		text = text[i+len(name):]
-		if text == "" || !isWord(text[0]) {
-			return true
-		}
-	}
 }

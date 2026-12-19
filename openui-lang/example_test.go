@@ -1,6 +1,7 @@
 package openuilang_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -112,26 +113,50 @@ func ExampleRuntime() {
 label = Text("Clicked " + $count + " times")
 $count = 0`, lib)
 
-	// The whole program arrived at once: set it and end the stream.
 	rt := openuilang.NewRuntime(lib)
-	rt.SetProgram(p, false)
-	rt.EndStream()
 
 	// child returns the i-th child of the evaluated root.
 	child := func(i int) *openuilang.Element {
 		tree, _ := rt.Tree()
 		return tree.Prop("children").(openuilang.List)[i].(*openuilang.Element)
 	}
-	fmt.Println(child(0).Prop("text"))
+	serve := func(effects []openuilang.Effect) {
+		for _, effect := range effects {
+			if _, ok := effect.(openuilang.RedrawEffect); !ok {
+				panic(fmt.Sprintf("unexpected effect: %T", effect))
+			}
+			fmt.Println(child(0).Prop("text"))
+		}
+	}
+
+	// A whole program starts queries immediately. No EndStream is needed.
+	serve(rt.SetProgram(p, false))
 
 	// A click runs the plan the button's action prop holds.
 	plan := child(1).Prop("action").(*openuilang.Plan)
-	for _, effect := range rt.Act("Add", "", plan) {
-		fmt.Printf("%T\n", effect)
-	}
-	fmt.Println(child(0).Prop("text"))
+	serve(rt.Act("Add", "", plan))
 	// Output:
 	// Clicked 0 times
-	// openuilang.RedrawEffect
 	// Clicked 1 times
+}
+
+func ExampleMessage() {
+	// Store arbitrary text as JSON, not in the unescaped marker format.
+	data, err := json.Marshal(openuilang.Message{
+		Content: `root = Stack([Text("]]>openui:content?x=1")])`,
+		Context: openuilang.String("null"),
+		End:     true,
+	})
+	if err != nil {
+		panic(err)
+	}
+	var m openuilang.Message
+	if err := json.Unmarshal(data, &m); err != nil {
+		panic(err)
+	}
+	fmt.Println(m.Content)
+	fmt.Printf("%q\n", m.Context.(openuilang.String))
+	// Output:
+	// root = Stack([Text("]]>openui:content?x=1")])
+	// "null"
 }
